@@ -1,400 +1,528 @@
--- The Strongest Battlegrounds | Delta (Android): авто-блок, ESP, M1 после блока / после дэша
-local Players, RS, UIS, GS = game:GetService("Players"), game:GetService("RunService"), game:GetService("UserInputService"), game:GetService("GuiService")
-local HS = game:GetService("HttpService")
-local VIM
-pcall(function() VIM = game:GetService("VirtualInputManager") end)
-local LP = Players.LocalPlayer
-local PG = LP:WaitForChild("PlayerGui")
-local env = (getgenv and getgenv()) or _G
-if env.__TSB_STOP then pcall(env.__TSB_STOP) end
-local alive, conns = true, {}
-local function conn(c) conns[#conns + 1] = c; return c end
+-- tsb_dumper_v2.lua
+-- Target: TSB (PlaceId 10449761463) / Delta Executor (Mobile)
+-- Fixes v1 truncation: filters Delta's randomized HUI, deduplicates NET ignoring MousePos,
+-- and enforces per-section budgets so GC, CombatGUI, Block packets, Anims, and Sounds all fit.
 
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then return end
+
+local Env = (type(getgenv) == "function" and getgenv()) or _G
+if type(Env.AERO_DUMPER_CLEANUP) == "function" then
+	pcall(Env.AERO_DUMPER_CLEANUP)
+end
+
+local fnGetHui = type(gethui) == "function" and gethui or nil
+local fnGetGC = type(getgc) == "function" and getgc or nil
+local fnHookMeta = type(hookmetamethod) == "function" and hookmetamethod or nil
+local fnGetMethod = type(getnamecallmethod) == "function" and getnamecallmethod or nil
+local fnCheckCaller = type(checkcaller) == "function" and checkcaller or nil
+local fnNewCClosure = type(newcclosure) == "function" and newcclosure or nil
+local fnCopy = (type(setclipboard) == "function" and setclipboard)
+	or (type(toclipboard) == "function" and toclipboard) or nil
+local fnWriteFile = type(writefile) == "function" and writefile or nil
+
+local SafeParent = CoreGui
+if fnGetHui then
+	local ok, hui = pcall(fnGetHui)
+	if ok and hui then SafeParent = hui end
+end
+
+local Config = {
+	MaxGcTablesToVisit = 65000,
+	MaxGcHits = 45,
+	MaxKeysPerTable = 45,
+	MaxGuiNodes = 70,
+	MaxNetLogs = 40,
+	MaxAnimLogs = 35,
+	MaxSoundLogs = 25,
+	OutputFilename = "aero_tsb_dump_v2.txt",
+
+	IgnoreGuiNames = {
+		AERO_TSB_DUMPER = true, RobloxGui = true, TopBarApp = true,
+		PurchasePrompt = true, RobloxPromptGui = true, RobloxNetworkPauseNotification = true,
+		HeadsetDisconnectedDialog = true, ThemeProvider = true, PlayerList = true,
+		Chat = true, BubbleChat = true, DevConsoleMaster = true, Delta = true, DeltaIcon = true,
+	},
+	DeltaFingerprints = {
+		"access delta", "scripthub", "fps cap", "icon shape", "anti scam", "disable robux",
+	},
+	Keywords = {
+		"block", "counter", "dash", "side", "m1", "punch", "skill", "teleport", "tp",
+		"range", "delay", "anim", "parry", "guard", "undying", "combat", "auto", "stance",
+	},
+}
+
+local Alive = true
+local Recording = true
+local Conns, CharConns, PlayerConns = {}, {}, {}
+local UiRoot = nil
+local SetStatus = function(_) end
+
+local State = {
+	GcLines = {}, GuiLines = {},
+	NetLines = {}, NetSeen = {},
+	AnimLines = {}, AnimSeen = {},
+	SoundLines = {}, SoundSeen = {},
+	HookInstalled = false, HookActive = false, OldNamecall = nil,
+}
+
+local function track(c, b)
+	if c then table.insert(b or Conns, c) end
+	return c
+end
+
+local function clearBucket(b)
+	for i = #b, 1, -1 do
+		local c = b[i]
+		if c and c.Connected then pcall(function() c:Disconnect() end) end
+		b[i] = nil
+	end
+end
+
+local function hasWord(str, list)
+	if type(str) ~= "string" or str == "" then return false end
+	local low = string.lower(str)
+	for _, w in ipairs(list) do
+		if string.find(low, w, 1, true) then return true end
+	end
+	return false
+end
+
+local function looksLikeId(v)
+	if type(v) == "string" then
+		if string.find(v, "rbxassetid://", 1, true) then return true end
+		local d = v:match("^%d+$")
+		if d and #d >= 8 and #d <= 13 then return true end
+	elseif type(v) == "number" then
+		if v == math.floor(v) and v >= 10000000 and v <= 9999999999999 then return true end
+	end
+	return false
+end
+
+local function ser(v, depth, seen)
+	depth, seen = depth or 0, seen or {}
+	local t = typeof(v)
+	if t == "string" then
+		local s = v:gsub("[\r\n]", " ")
+		return string.format("%q", #s > 48 and (s:sub(1, 45) .. "...") or s)
+	elseif t == "number" or t == "boolean" or t == "nil" or t == "EnumItem" then
+		return tostring(v)
+	elseif t == "Instance" then
+		return "<" .. v.ClassName .. ":" .. v.Name .. ">"
+	elseif t == "CFrame" then
+		return "CF(...)"
+	elseif t == "Vector3" then
+		return string.format("V3(%.0f,%.0f,%.0f)", v.X, v.Y, v.Z)
+	elseif t == "table" then
+		if seen[v] or depth >= 2 then return "{...}" end
+		seen[v] = true
+		local parts, n = {}, 0
+		for k, val in pairs(v) do
+			n += 1
+			if n > 8 then table.insert(parts, "...") break end
+			local ks = type(k) == "string" and k or ("[" .. tostring(k) .. "]")
+			table.insert(parts, ks .. "=" .. ser(val, depth + 1, seen))
+		end
+		seen[v] = nil
+		return "{" .. table.concat(parts, ", ") .. "}"
+	end
+	return "<" .. t .. ">"
+end
+
+-- Detects Delta's obfuscated HUI ScreenGui by its internal labels
+local function isDeltaGui(sg)
+	if not sg or Config.IgnoreGuiNames[sg.Name] or sg == UiRoot then return true end
+	local checked = 0
+	for _, d in ipairs(sg:GetDescendants()) do
+		if d:IsA("TextLabel") or d:IsA("TextButton") then
+			checked += 1
+			if hasWord(d.Text, Config.DeltaFingerprints) then return true end
+			if checked >= 45 then break end
+		end
+	end
+	return false
+end
+
+-- 1) GC table scanner (catches CombatGUI anim/counter/config tables)
+local function scanGc()
+	State.GcLines = {}
+	if not fnGetGC then
+		table.insert(State.GcLines, "getgc unavailable")
+		return 0
+	end
+	local ok, gc = pcall(fnGetGC, true)
+	if not ok or type(gc) ~= "table" then return 0 end
+
+	local visited, hits = 0, 0
+	for i = 1, #gc do
+		local obj = gc[i]
+		if type(obj) == "table" and obj ~= Config and obj ~= State and obj ~= Env then
+			visited += 1
+			if visited > Config.MaxGcTablesToVisit or hits >= Config.MaxGcHits then break end
+			local kwN, idN, keyN = 0, 0, 0
+			local sample = {}
+			for k, v in pairs(obj) do
+				keyN += 1
+				if keyN > Config.MaxKeysPerTable then break end
+				local ks = tostring(k)
+				local kHit = hasWord(ks, Config.Keywords)
+				local vKw = type(v) == "string" and hasWord(v, Config.Keywords)
+				local vId = looksLikeId(v) or looksLikeId(k)
+				if kHit or vKw then kwN += 1 end
+				if vId then idN += 1 end
+				if (kHit or vKw or vId) and #sample < 10 then
+					table.insert(sample, ks .. "=" .. ser(v, 1))
+				end
+			end
+			if (kwN >= 2) or (idN >= 3) or (kwN >= 1 and idN >= 1) then
+				hits += 1
+				table.insert(State.GcLines, string.format(
+					"[GC#%d kw=%d id=%d n=%d] %s", hits, kwN, idN, keyN, table.concat(sample, " | ")
+				))
+			end
+		end
+	end
+	return hits
+end
+
+-- 2) CombatGUI + Mobile PlayerGui button scanner (Delta skipped)
+local function dumpContainer(root, tag, out, budget)
+	if not root then return end
+	for _, sg in ipairs(root:GetChildren()) do
+		if budget.n >= Config.MaxGuiNodes then return end
+		if sg:IsA("ScreenGui") and not isDeltaGui(sg) then
+			budget.n += 1
+			table.insert(out, string.format("[%s] ScreenGui %q En=%s", tag, sg.Name, tostring(sg.Enabled)))
+			for _, d in ipairs(sg:GetDescendants()) do
+				if budget.n >= Config.MaxGuiNodes then
+					table.insert(out, "...(gui cap)")
+					return
+				end
+				if d:IsA("TextButton") or d:IsA("ImageButton") or d:IsA("TextLabel") then
+					local txt = (d:IsA("TextButton") or d:IsA("TextLabel")) and d.Text or ""
+					local clean = txt:gsub("[\r\n]", " "):sub(1, 32)
+					if clean ~= "" or d:IsA("TextButton") or d:IsA("ImageButton") then
+						budget.n += 1
+						local p, s = d.Position, d.Size
+						table.insert(out, string.format(
+							"  %s %q Vis=%s Txt=%q Pos=(%.2f,%d,%.2f,%d) Sz=(%.2f,%d,%.2f,%d)",
+							d.ClassName, d.Name, tostring(d.Visible), clean,
+							p.X.Scale, p.X.Offset, p.Y.Scale, p.Y.Offset,
+							s.X.Scale, s.X.Offset, s.Y.Scale, s.Y.Offset
+						))
+					end
+				end
+			end
+		end
+	end
+end
+
+local function scanGui()
+	State.GuiLines = {}
+	local budget = { n = 0 }
+	if SafeParent ~= CoreGui then dumpContainer(SafeParent, "HUI", State.GuiLines, budget) end
+	dumpContainer(CoreGui, "CoreGui", State.GuiLines, budget)
+
+	local pgui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	if pgui then
+		for _, d in ipairs(pgui:GetDescendants()) do
+			if budget.n >= Config.MaxGuiNodes + 25 then break end
+			if (d:IsA("TextButton") or d:IsA("ImageButton")) and d.Visible then
+				local txt = d:IsA("TextButton") and d.Text or ""
+				if hasWord(d.Name, Config.Keywords) or hasWord(txt, Config.Keywords)
+					or string.find(string.lower(d:GetFullName()), "touch", 1, true) then
+					budget.n += 1
+					table.insert(State.GuiLines, string.format(
+						"[MobBtn] %s %q Txt=%q", d.ClassName, d:GetFullName(), txt:gsub("[\r\n]", " "):sub(1, 24)
+					))
+				end
+			end
+		end
+	end
+	return budget.n
+end
+
+-- 3) Deduplicated __namecall hook (ignores MousePos differences so all actions fit)
+local function buildNetDedupKey(fromExec, rName, method, args)
+	local k = (fromExec and "E|" or "G|") .. rName .. "|" .. method
+	if args.n >= 1 and type(args[1]) == "table" then
+		local t = args[1]
+		k ..= "|G=" .. tostring(t.Goal)
+			.. "|K=" .. tostring(t.Key)
+			.. "|D=" .. tostring(t.Dash)
+			.. "|M=" .. tostring(t.Mobile)
+			.. "|T=" .. tostring(t.Tool)
+	else
+		k ..= "|" .. ser(args[1], 0)
+	end
+	return k
+end
+
+local function installHook()
+	if State.HookInstalled then State.HookActive = true return true end
+	if not fnHookMeta or not fnGetMethod then return false end
+	local oldNc
+	local function detour(self, ...)
+		if Alive and State.HookActive and Recording then
+			local m = fnGetMethod()
+			if (m == "FireServer" or m == "InvokeServer")
+				and typeof(self) == "Instance"
+				and (self:IsA("RemoteEvent") or self:IsA("RemoteFunction")) then
+				if #State.NetLines < Config.MaxNetLogs then
+					local fromExec = fnCheckCaller and fnCheckCaller() or false
+					local rName = self.Name
+					if fromExec or rName == "Communicate" or hasWord(rName, Config.Keywords) then
+						local args = table.pack(...)
+						local dkey = buildNetDedupKey(fromExec, rName, m, args)
+						if not State.NetSeen[dkey] then
+							State.NetSeen[dkey] = true
+							local parts = {}
+							for i = 1, math.min(args.n, 5) do parts[i] = ser(args[i], 0) end
+							table.insert(State.NetLines, string.format(
+								"[%s] %s:%s(%s)", fromExec and "EXEC" or "GAME", rName, m, table.concat(parts, ", ")
+							))
+						end
+					end
+				end
+			end
+		end
+		return oldNc(self, ...)
+	end
+	local wrapped = fnNewCClosure and fnNewCClosure(detour) or detour
+	local ok, prev = pcall(fnHookMeta, game, "__namecall", wrapped)
+	if ok and type(prev) == "function" then
+		oldNc, State.OldNamecall, State.HookInstalled, State.HookActive = prev, prev, true, true
+		return true
+	end
+	return false
+end
+
+local function removeHook()
+	State.HookActive = false
+	if State.HookInstalled and State.OldNamecall and fnHookMeta then
+		pcall(fnHookMeta, game, "__namecall", State.OldNamecall)
+		State.HookInstalled, State.OldNamecall = false, nil
+	end
+end
+
+-- 4) Live Anims & Local Sounds
+local function logAnim(who, tr)
+	if not Alive or not Recording or not tr or not tr.Animation or #State.AnimLines >= Config.MaxAnimLogs then return end
+	local raw = tostring(tr.Animation.AnimationId or "")
+	local id = raw:match("(%d+)") or raw
+	local key = who .. ":" .. id
+	if State.AnimSeen[key] then return end
+	State.AnimSeen[key] = true
+	table.insert(State.AnimLines, string.format(
+		"[Anim] %s id=%s name=%q prio=%s",
+		who, id, tostring(tr.Name or ""), tostring(tr.Priority and tr.Priority.Name or "?")
+	))
+end
+
+local function hookAnim(p, char)
+	if not char then return end
+	local b = (p == LocalPlayer) and CharConns or (PlayerConns[p] or {})
+	if p ~= LocalPlayer then PlayerConns[p] = b end
+	task.spawn(function()
+		local hum = char:WaitForChild("Humanoid", 5)
+		if not Alive or not hum then return end
+		local anim = hum:FindFirstChildOfClass("Animator") or hum:WaitForChild("Animator", 5)
+		if not Alive or not anim then return end
+		local tag = (p == LocalPlayer) and "LOCAL" or ("ENEMY:" .. p.Name)
+		track(anim.AnimationPlayed:Connect(function(tr) logAnim(tag, tr) end), b)
+	end)
+end
+
+local function hookLocal(char)
+	clearBucket(CharConns)
+	if not char then return end
+	hookAnim(LocalPlayer, char)
+	local function ws(s)
+		if not s:IsA("Sound") then return end
+		track(s.Played:Connect(function()
+			if not Alive or not Recording or #State.SoundLines >= Config.MaxSoundLogs then return end
+			local sid = tostring(s.SoundId or ""):match("(%d+)") or tostring(s.SoundId)
+			local key = s.Name .. ":" .. sid
+			if State.SoundSeen[key] then return end
+			State.SoundSeen[key] = true
+			table.insert(State.SoundLines, string.format("[Snd] %q id=%s", s.Name, sid))
+		end), CharConns)
+	end
+	for _, d in ipairs(char:GetDescendants()) do ws(d) end
+	track(char.DescendantAdded:Connect(ws), CharConns)
+end
+
+local function watchEnemy(p)
+	if p == LocalPlayer then return end
+	if PlayerConns[p] then clearBucket(PlayerConns[p]) end
+	PlayerConns[p] = {}
+	if p.Character then hookAnim(p, p.Character) end
+	track(p.CharacterAdded:Connect(function(c) hookAnim(p, c) end), PlayerConns[p])
+end
+
+if LocalPlayer.Character then hookLocal(LocalPlayer.Character) end
+track(LocalPlayer.CharacterAdded:Connect(hookLocal))
+for _, p in ipairs(Players:GetPlayers()) do watchEnemy(p) end
+track(Players.PlayerAdded:Connect(watchEnemy))
+track(Players.PlayerRemoving:Connect(function(p)
+	if PlayerConns[p] then clearBucket(PlayerConns[p]); PlayerConns[p] = nil end
+end))
+
+local function capSection(lines, maxChars)
+	local s = table.concat(lines, "\n")
+	if #s > maxChars then return s:sub(1, maxChars) .. "\n...(section capped)" end
+	return s
+end
+
+local function buildReport()
+	return table.concat({
+		"=== AERO TSB DUMP V2 ===",
+		string.format("PlaceId=%d | Hook=%s | GC=%s", game.PlaceId, tostring(State.HookInstalled), tostring(fnGetGC ~= nil)),
+		"",
+		"--- NET (DEDUP) [" .. #State.NetLines .. "] ---",
+		capSection(State.NetLines, 3500),
+		"",
+		"--- COMBAT GUI + MOB BTNS [" .. #State.GuiLines .. "] ---",
+		capSection(State.GuiLines, 4200),
+		"",
+		"--- GC TABLES [" .. #State.GcLines .. "] ---",
+		capSection(State.GcLines, 5500),
+		"",
+		"--- ANIMS [" .. #State.AnimLines .. "] ---",
+		capSection(State.AnimLines, 2600),
+		"",
+		"--- LOCAL SOUNDS [" .. #State.SoundLines .. "] ---",
+		capSection(State.SoundLines, 1600),
+	}, "\n")
+end
+
+-- Compact Touch UI
 local gui = Instance.new("ScreenGui")
-gui.Name = "TSBMenu"; gui.ResetOnSpawn = false; gui.DisplayOrder = 999; gui.Parent = PG
-local fold = Instance.new("Folder"); fold.Parent = gui
-env.__TSB_STOP = function()
-    alive = false
-    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
-    pcall(function() gui:Destroy() end)
+gui.Name = "AERO_TSB_DUMPER"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.Parent = SafeParent
+UiRoot = gui
+
+local pill = Instance.new("TextButton")
+pill.Size = UDim2.fromOffset(82, 32)
+pill.Position = UDim2.new(1, -96, 0.20, 0)
+pill.BackgroundColor3 = Color3.fromRGB(24, 20, 34)
+pill.TextColor3 = Color3.fromRGB(255, 195, 70)
+pill.Font = Enum.Font.GothamBold
+pill.TextSize = 12
+pill.Text = "[DUMP2]"
+pill.Parent = gui
+local c1 = Instance.new("UICorner"); c1.CornerRadius = UDim.new(0, 9); c1.Parent = pill
+
+local panel = Instance.new("Frame")
+panel.Size = UDim2.fromOffset(220, 196)
+panel.Position = UDim2.new(1, -234, 0.20, 38)
+panel.BackgroundColor3 = Color3.fromRGB(16, 16, 24)
+panel.BackgroundTransparency = 0.08
+panel.Parent = gui
+local c2 = Instance.new("UICorner"); c2.CornerRadius = UDim.new(0, 10); c2.Parent = panel
+
+local status = Instance.new("TextLabel")
+status.Size = UDim2.new(1, -12, 0, 28)
+status.Position = UDim2.fromOffset(6, 4)
+status.BackgroundTransparency = 1
+status.Font = Enum.Font.Gotham
+status.TextSize = 10
+status.TextWrapped = true
+status.TextXAlignment = Enum.TextXAlignment.Left
+status.TextColor3 = Color3.fromRGB(170, 225, 255)
+status.Text = "Запусти CombatGUI + открой [+]"
+status.Parent = panel
+SetStatus = function(m) if status and status.Parent then status.Text = tostring(m) end end
+
+local list = Instance.new("Frame")
+list.Size = UDim2.new(1, -12, 1, -36)
+list.Position = UDim2.fromOffset(6, 34)
+list.BackgroundTransparency = 1
+list.Parent = panel
+local lay = Instance.new("UIListLayout"); lay.Padding = UDim.new(0, 5); lay.Parent = list
+
+local function mkBtn(txt, col, cb)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(1, 0, 0, 28)
+	b.BackgroundColor3 = col
+	b.TextColor3 = Color3.fromRGB(240, 244, 252)
+	b.Font = Enum.Font.GothamSemibold
+	b.TextSize = 11
+	b.Text = txt
+	b.Parent = list
+	local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 6); c.Parent = b
+	track(b.MouseButton1Click:Connect(function() cb(b) end))
+	return b
 end
 
-local CFG = { block = true, esp = true, m1blk = false, m1dash = false, onlyTarget = false, log = false, target = "", method = "key",
-    range = 18, react = 0.05, hold = 0.6, hitWin = 0.35, hitRange = 9, m1delay = 0.12, dashSpd = 50, dashHold = 1.0, minPrio = 2 }
-local FILE = "tsb_cfg.json"
-pcall(function()
-    if isfile and isfile(FILE) then
-        for k, v in pairs(HS:JSONDecode(readfile(FILE))) do if type(v) == type(CFG[k]) then CFG[k] = v end end
-    end
-end)
-local function save() pcall(function() writefile(FILE, HS:JSONEncode(CFG)) end) end
-
-local stat
-local function say(t) if stat then stat.Text = t end end
-
----------------------------------------------------------------- вспомогательное
-local function root(p) local c = p.Character; return c and c:FindFirstChild("HumanoidRootPart") end
-local function hum(p) local c = p.Character; return c and c:FindFirstChildOfClass("Humanoid") end
-local function relation(p) -- расстояние до врага и смотрит ли он на меня (1 = прямо на меня)
-    local a, b = root(p), root(LP)
-    if not (a and b) then return 1e9, -1 end
-    local d = b.Position - a.Position
-    local m = d.Magnitude
-    return m, m > 0 and a.CFrame.LookVector:Dot(d.Unit) or 1
-end
-
----------------------------------------------------------------- нажатия: key / touch / click
-local bcache = {}
-local function findBtn(kind, words) -- кнопка экранного интерфейса по имени/тексту
-    local c = bcache[kind]
-    if c and c.b.Parent and os.clock() - c.t < 4 then return c.b end
-    for _, d in ipairs(PG:GetDescendants()) do
-        if d:IsA("GuiButton") and not d:IsDescendantOf(gui) then
-            local n = (d.Name .. (d:IsA("TextButton") and d.Text or "")):lower()
-            for _, w in ipairs(words) do
-                if n:find(w, 1, true) then bcache[kind] = { b = d, t = os.clock() }; return d end
-            end
-        end
-    end
-end
-local function center(b)
-    local p = b.AbsolutePosition + b.AbsoluteSize / 2
-    local sg = b:FindFirstAncestorOfClass("ScreenGui")
-    local i = (sg and not sg.IgnoreGuiInset) and GS:GetGuiInset() or Vector2.zero
-    return p.X + i.X, p.Y + i.Y
-end
-local function act(kind, down) -- kind: "block" | "m1"
-    if not VIM then return end
-    if CFG.method == "key" then
-        if kind == "block" then
-            pcall(function() VIM:SendKeyEvent(down, Enum.KeyCode.F, false, game) end)
-        else
-            local v = workspace.CurrentCamera.ViewportSize
-            pcall(function() VIM:SendMouseButtonEvent(v.X / 2, v.Y / 2, 0, down, game, 0) end)
-        end
-        return
-    end
-    local b = findBtn(kind, kind == "block" and { "block", "блок" } or { "m1", "punch", "attack", "удар" })
-    if not b then say("нет кнопки: " .. kind); return end
-    local x, y = center(b)
-    if CFG.method == "touch" then pcall(function() VIM:SendTouchEvent(77, down and 0 or 2, x, y) end)
-    else pcall(function() VIM:SendMouseButtonEvent(x, y, 0, down, game, 0) end) end
-end
-
-local blocking, blockUntil, lastM1 = false, 0, 0
-local function startBlock(dur)
-    blockUntil = math.max(blockUntil, os.clock() + dur)
-    if blocking then return end
-    blocking = true
-    act("block", true)
-    task.spawn(function()
-        while os.clock() < blockUntil and alive do task.wait(0.03) end
-        act("block", false)
-        blocking = false
-    end)
-end
-local function m1once() -- ровно один удар: блок отпускаем, через m1delay бьём
-    if os.clock() - lastM1 < 0.4 then return end
-    lastM1 = os.clock()
-    blockUntil = 0
-    task.delay(CFG.m1delay, function()
-        act("m1", true); task.wait(0.05); act("m1", false)
-        say("M1 после блока")
-    end)
-end
-
----------------------------------------------------------------- реакция на атаки
-local seen, dashAt, lastPos = {}, {}, {}
-local function onAnim(p, track)
-    local ok, id = pcall(function() return track.Animation.AnimationId end)
-    id = ok and id or "?"
-    local prio = track.Priority.Value
-    if CFG.log then
-        local s = seen[id] or { n = 0, p = prio, who = p.Name }
-        s.n = s.n + 1; seen[id] = s
-    end
-    if not CFG.block or track.Looped or prio < CFG.minPrio then return end
-    local isTarget = CFG.target ~= "" and p.Name == CFG.target
-    if CFG.onlyTarget and CFG.target ~= "" and not isTarget then return end
-    local d, f = relation(p)
-    if d > CFG.range or f < 0.2 then return end
-    task.delay(CFG.react * (0.7 + math.random() * 0.6), function() startBlock(CFG.hold) end)
-    say("блок: " .. p.Name)
-    local afterDash = CFG.m1dash and isTarget and dashAt[p] and os.clock() - dashAt[p] < CFG.dashHold + 1
-    if CFG.m1blk or afterDash then
-        local h = hum(LP)
-        local hp0 = h and h.Health or 0
-        task.delay(CFG.hitWin, function()
-            local d2 = relation(p)
-            local h2 = hum(LP)
-            -- ударил именно в блок: враг рядом, наше здоровье не упало, блок держим
-            if blocking and d2 <= CFG.hitRange and h2 and h2.Health >= hp0 - 0.5 then
-                dashAt[p] = nil
-                m1once()
-            end
-        end)
-    end
-end
-
-conn(RS.Heartbeat:Connect(function(dt) -- дэш цели: резкий рывок в мою сторону
-    if not (CFG.m1dash and CFG.target ~= "") then return end
-    local p = Players:FindFirstChild(CFG.target)
-    local r = p and root(p)
-    if not r then return end
-    local prev = lastPos[p]
-    lastPos[p] = r.Position
-    if not prev or dt <= 0 then return end
-    local d, f = relation(p)
-    if (r.Position - prev).Magnitude / dt > CFG.dashSpd and d <= CFG.range * 1.6 and f > 0.3 and os.clock() - (dashAt[p] or 0) > 1.2 then
-        dashAt[p] = os.clock()
-        startBlock(CFG.dashHold)
-        say("дэш: " .. p.Name)
-    end
-end))
-
----------------------------------------------------------------- ESP
-local esp = {}
-local function clearEsp(p)
-    local e = esp[p]
-    if e then for _, o in ipairs(e) do pcall(function() o:Destroy() end) end end
-    esp[p] = nil
-end
-local function makeEsp(p)
-    clearEsp(p)
-    if not CFG.esp or p == LP or not p.Character then return end
-    local col = (p.Name == CFG.target) and Color3.fromRGB(255, 60, 60) or Color3.fromRGB(80, 160, 255)
-    local hl = Instance.new("Highlight")
-    hl.Adornee = p.Character; hl.FillColor = col; hl.FillTransparency = 0.6; hl.OutlineColor = col
-    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop; hl.Parent = fold
-    local bb = Instance.new("BillboardGui")
-    bb.Adornee = p.Character:FindFirstChild("Head"); bb.Size = UDim2.fromOffset(140, 18)
-    bb.StudsOffset = Vector3.new(0, 2.5, 0); bb.AlwaysOnTop = true; bb.Parent = fold
-    local t = Instance.new("TextLabel")
-    t.Size = UDim2.fromScale(1, 1); t.BackgroundTransparency = 1; t.TextColor3 = col; t.TextStrokeTransparency = 0.4
-    t.Font = Enum.Font.GothamBold; t.TextSize = 12; t.Text = p.Name; t.Parent = bb
-    esp[p] = { hl, bb, t }
-end
-local function rebuildEsp()
-    for p in pairs(esp) do clearEsp(p) end
-    for _, p in ipairs(Players:GetPlayers()) do makeEsp(p) end
-end
-task.spawn(function()
-    while alive do
-        task.wait(0.5)
-        for p, e in pairs(esp) do
-            pcall(function()
-                local a, b = root(p), root(LP)
-                e[3].Text = string.format("%s [%d]", p.Name, (a and b) and (a.Position - b.Position).Magnitude or 0)
-            end)
-        end
-    end
+mkBtn("1. Scan CombatGUI + GC", Color3.fromRGB(45, 70, 115), function()
+	SetStatus("Сканирую (Delta пропустим)...")
+	task.defer(function()
+		local g = scanGc()
+		local u = scanGui()
+		SetStatus(string.format("GC=%d GUI=%d Net=%d Anim=%d Snd=%d", g, u, #State.NetLines, #State.AnimLines, #State.SoundLines))
+	end)
 end)
 
-local refreshList = function() end
-local function hook(p)
-    if p == LP then return end
-    local function setup(c)
-        makeEsp(p)
-        task.spawn(function()
-            local h = c:WaitForChild("Humanoid", 5)
-            local a = h and (h:FindFirstChildOfClass("Animator") or h:WaitForChild("Animator", 5))
-            if a then conn(a.AnimationPlayed:Connect(function(t) onAnim(p, t) end)) end
-        end)
-    end
-    if p.Character then setup(p.Character) end
-    conn(p.CharacterAdded:Connect(setup))
-    conn(p.CharacterRemoving:Connect(function() clearEsp(p) end))
-end
-for _, p in ipairs(Players:GetPlayers()) do hook(p) end
-conn(Players.PlayerAdded:Connect(function(p) hook(p); refreshList() end))
-conn(Players.PlayerRemoving:Connect(function(p) clearEsp(p); refreshList() end))
-
----------------------------------------------------------------- меню
-local function mk(c, p, par)
-    local o = Instance.new(c)
-    for k, v in pairs(p) do o[k] = v end
-    o.Parent = par
-    return o
-end
-local BG, BTN, TXT = Color3.fromRGB(28, 30, 38), Color3.fromRGB(48, 52, 66), Color3.fromRGB(235, 235, 240)
-local BLUE, GREEN, RED = Color3.fromRGB(60, 110, 230), Color3.fromRGB(40, 120, 70), Color3.fromRGB(120, 50, 50)
-local ord = 0
-local function nx() ord = ord + 1; return ord end
-local function rc(o, r) mk("UICorner", { CornerRadius = UDim.new(0, r or 6) }, o) end
-local function drag(handle, target, onTap)
-    local d, moved, sp, si
-    handle.InputBegan:Connect(function(i)
-        if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
-            d = true; moved = false; sp = target.Position; si = i.Position
-            i.Changed:Connect(function()
-                if i.UserInputState == Enum.UserInputState.End then
-                    if d and not moved and onTap then onTap() end
-                    d = false
-                end
-            end)
-        end
-    end)
-    conn(UIS.InputChanged:Connect(function(i)
-        if d and (i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseMovement) then
-            local v = i.Position - si
-            if v.Magnitude > 8 then moved = true end
-            if moved then target.Position = UDim2.new(sp.X.Scale, sp.X.Offset + v.X, sp.Y.Scale, sp.Y.Offset + v.Y) end
-        end
-    end))
-end
-
-local root_ = mk("Frame", { Size = UDim2.fromOffset(250, 26), Position = UDim2.fromOffset(56, 40), AutomaticSize = Enum.AutomaticSize.Y,
-    BackgroundColor3 = BG, BorderSizePixel = 0, Visible = false }, gui)
-mk("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 3) }, root_)
-rc(root_, 8)
-local title = mk("TextLabel", { Size = UDim2.new(1, 0, 0, 26), BackgroundColor3 = BLUE, Active = true, Text = "  The Strongest BG",
-    TextColor3 = TXT, Font = Enum.Font.GothamBold, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left }, root_)
-rc(title, 8)
-local function tb(txt, x, fs, fn)
-    local b = mk("TextButton", { Size = UDim2.fromOffset(26, 26), Position = UDim2.new(1, x, 0, 0), BackgroundTransparency = 1,
-        Text = txt, TextColor3 = TXT, TextSize = fs, Font = Enum.Font.GothamBold }, title)
-    b.MouseButton1Click:Connect(fn)
-end
-tb("✕", -26, 14, function() env.__TSB_STOP() end)
-tb("–", -52, 18, function() root_.Visible = false end)
-drag(title, root_)
-
-local body = mk("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = 1 }, root_)
-mk("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 3) }, body)
-mk("UIPadding", { PaddingLeft = UDim.new(0, 5), PaddingRight = UDim.new(0, 5), PaddingBottom = UDim.new(0, 5) }, body)
-local tabs = mk("Frame", { Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, LayoutOrder = nx() }, body)
-local pages, tbtns = {}, {}
-local function show(n)
-    for k, p in pairs(pages) do p.Visible = (k == n) end
-    for k, b in pairs(tbtns) do b.BackgroundColor3 = (k == n) and BLUE or BTN end
-end
-local function page(key, label, idx, scroll)
-    local b = mk("TextButton", { Size = UDim2.new(0.5, -2, 1, 0), Position = UDim2.new((idx - 1) / 2, 0, 0, 0), BackgroundColor3 = BTN,
-        Text = label, TextColor3 = TXT, Font = Enum.Font.GothamBold, TextSize = 12 }, tabs)
-    rc(b)
-    b.MouseButton1Click:Connect(function() show(key) end)
-    tbtns[key] = b
-    local p
-    if scroll then
-        p = mk("ScrollingFrame", { Size = UDim2.new(1, 0, 0, 230), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4,
-            AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), LayoutOrder = nx(), Visible = false }, body)
-    else
-        p = mk("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = nx(), Visible = false }, body)
-    end
-    mk("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 3) }, p)
-    pages[key] = p
-    return p
-end
-local pMain, pSet = page("main", "Главная", 1), page("set", "Настройки", 2, true)
-
-local function button(par, textFn, fn, colFn)
-    local b = mk("TextButton", { Size = UDim2.new(1, 0, 0, 24), BackgroundColor3 = BTN, TextColor3 = TXT, Font = Enum.Font.Gotham,
-        TextSize = 12, TextScaled = true, LayoutOrder = nx() }, par)
-    mk("UITextSizeConstraint", { MaxTextSize = 12 }, b)
-    mk("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4) }, b)
-    rc(b)
-    local function upd() b.Text = textFn(); if colFn then b.BackgroundColor3 = colFn() end end
-    upd()
-    b.MouseButton1Click:Connect(function() fn(); upd() end)
-    return b
-end
-local grid = mk("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = nx() }, pMain)
-mk("UIGridLayout", { CellSize = UDim2.new(0.5, -2, 0, 26), CellPadding = UDim2.fromOffset(4, 4), SortOrder = Enum.SortOrder.LayoutOrder }, grid)
-local function toggle(name, key, after)
-    button(grid, function() return name .. ": " .. (CFG[key] and "ВКЛ" or "ВЫКЛ") end,
-        function() CFG[key] = not CFG[key]; save(); if after then after() end end,
-        function() return CFG[key] and GREEN or RED end)
-end
-toggle("Авто-блок", "block")
-toggle("ESP", "esp", rebuildEsp)
-toggle("M1 после блока", "m1blk")
-toggle("M1 после дэша", "m1dash")
-toggle("Только цель", "onlyTarget")
-toggle("Лог ID анимаций", "log")
-
--- выбор цели списком
-local listF
-local tbtn = button(pMain, function() return "Цель: " .. (CFG.target == "" and "все игроки" or CFG.target) end,
-    function() listF.Visible = not listF.Visible end)
-listF = mk("ScrollingFrame", { Size = UDim2.new(1, 0, 0, 110), BackgroundColor3 = BG, Visible = false, ScrollBarThickness = 4,
-    AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), LayoutOrder = nx() }, pMain)
-mk("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 2) }, listF)
-refreshList = function()
-    for _, c in ipairs(listF:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
-    local function item(name, val)
-        local b = mk("TextButton", { Size = UDim2.new(1, -6, 0, 22), BackgroundColor3 = (CFG.target == val) and BLUE or BTN, Text = name,
-            TextColor3 = TXT, Font = Enum.Font.Gotham, TextSize = 12 }, listF)
-        rc(b, 5)
-        b.MouseButton1Click:Connect(function()
-            CFG.target = val; save(); listF.Visible = false
-            tbtn.Text = "Цель: " .. (val == "" and "все игроки" or val)
-            rebuildEsp(); refreshList()
-        end)
-    end
-    item("Все игроки", "")
-    for _, p in ipairs(Players:GetPlayers()) do if p ~= LP then item(p.DisplayName .. " (@" .. p.Name .. ")", p.Name) end end
-end
-refreshList()
-
-local MS = { key = "touch", touch = "click", click = "key" }
-button(pMain, function() return "Нажатия: " .. CFG.method:upper() end, function() CFG.method = MS[CFG.method] or "key"; save() end)
-button(pMain, function() return "Копировать лог анимаций" end, function()
-    local L = {}
-    for id, s in pairs(seen) do L[#L + 1] = string.format("%s | x%d | prio %d | %s", id, s.n, s.p, s.who) end
-    table.sort(L)
-    local ok = pcall(function() setclipboard(table.concat(L, "\n")) end)
-    say(ok and ("скопировано: " .. #L) or "нет setclipboard")
+mkBtn("2. Copy + Save Dump V2", Color3.fromRGB(115, 78, 28), function()
+	local txt = buildReport()
+	local out = {}
+	if fnCopy and pcall(fnCopy, txt) then table.insert(out, "Clipboard") end
+	if fnWriteFile and pcall(fnWriteFile, Config.OutputFilename, txt) then table.insert(out, Config.OutputFilename) end
+	SetStatus(#out > 0 and ("OK (" .. #txt .. "ch): " .. table.concat(out, "+")) or "Выведено в консоль")
+	if #out == 0 then print(txt) end
 end)
-stat = mk("TextLabel", { Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, TextColor3 = Color3.fromRGB(170, 200, 255),
-    Font = Enum.Font.Gotham, TextSize = 12, TextWrapped = true, Text = "готово", LayoutOrder = nx() }, pMain)
 
--- настройки: ползунок + поле для своего числа
-local sl, active = {}, nil
-local function slider(label, key, lo, hi, step, fmt, minV, maxV)
-    local row = mk("Frame", { Size = UDim2.new(1, -6, 0, 42), BackgroundTransparency = 1, Active = true, LayoutOrder = nx() }, pSet)
-    local lbl = mk("TextLabel", { Size = UDim2.new(1, -60, 0, 20), BackgroundTransparency = 1, TextColor3 = TXT, Font = Enum.Font.Gotham,
-        TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, Text = label }, row)
-    local box = mk("TextBox", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0), Size = UDim2.fromOffset(56, 20),
-        BackgroundColor3 = BTN, TextColor3 = TXT, Font = Enum.Font.GothamBold, TextSize = 12, ClearTextOnFocus = true, Text = "" }, row)
-    rc(box, 5)
-    local track = mk("Frame", { Position = UDim2.new(0, 8, 0, 32), Size = UDim2.new(1, -16, 0, 6), BackgroundColor3 = BTN, BorderSizePixel = 0 }, row)
-    rc(track, 3)
-    local fill = mk("Frame", { Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = BLUE, BorderSizePixel = 0 }, track)
-    rc(fill, 3)
-    local knob = mk("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.fromOffset(18, 18),
-        BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, ZIndex = 2 }, track)
-    rc(knob, 9)
-    local function refresh()
-        local t = math.clamp((CFG[key] - lo) / (hi - lo), 0, 1)
-        fill.Size = UDim2.new(t, 0, 1, 0); knob.Position = UDim2.new(t, 0, 0.5, 0)
-        if not box:IsFocused() then box.Text = string.format(fmt, CFG[key]) end
-    end
-    local function setX(x)
-        local w = track.AbsoluteSize.X
-        if w <= 0 then return end
-        local v = math.floor((lo + (hi - lo) * math.clamp((x - track.AbsolutePosition.X) / w, 0, 1)) / step + 0.5) * step
-        CFG[key] = tonumber(string.format("%.3f", math.clamp(v, lo, hi)))
-        refresh()
-    end
-    local hit = mk("Frame", { Position = UDim2.new(0, 0, 0, 24), Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1, Active = true, ZIndex = 3 }, row)
-    hit.InputBegan:Connect(function(i)
-        if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then active = setX; setX(i.Position.X) end
-    end)
-    box.FocusLost:Connect(function()
-        local v = tonumber((box.Text:gsub(",", ".")))
-        if v then CFG[key] = math.clamp(v, minV, maxV); save() end
-        refresh()
-    end)
-    refresh()
+mkBtn("Clear Logs", Color3.fromRGB(46, 46, 60), function()
+	State.NetLines, State.NetSeen = {}, {}
+	State.AnimLines, State.AnimSeen = {}, {}
+	State.SoundLines, State.SoundSeen = {}, {}
+	SetStatus("Очищено")
+end)
+
+mkBtn("Unload", Color3.fromRGB(115, 32, 38), function()
+	if type(Env.AERO_DUMPER_CLEANUP) == "function" then Env.AERO_DUMPER_CLEANUP() end
+end)
+
+local drag, moved, dS, pS = false, false, nil, nil
+track(pill.InputBegan:Connect(function(i)
+	if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+		drag, moved, dS, pS = true, false, i.Position, pill.Position
+	end
+end))
+track(UserInputService.InputChanged:Connect(function(i)
+	if not drag then return end
+	if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseMovement then
+		local d = i.Position - dS
+		if d.Magnitude > 8 then moved = true end
+		pill.Position = UDim2.new(pS.X.Scale, pS.X.Offset + d.X, pS.Y.Scale, pS.Y.Offset + d.Y)
+		panel.Position = UDim2.new(pill.Position.X.Scale, pill.Position.X.Offset - 138, pill.Position.Y.Scale, pill.Position.Y.Offset + 38)
+	end
+end))
+track(UserInputService.InputEnded:Connect(function(i)
+	if not drag then return end
+	if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+		drag = false
+		if not moved then panel.Visible = not panel.Visible end
+	end
+end))
+
+local okH = installHook()
+SetStatus(okH and "V2 Hook OK | Зажми блок и открой [+]" or "V2 без hook (GC+GUI+Anim OK)")
+
+Env.AERO_DUMPER_CLEANUP = function()
+	if not Alive then return end
+	Alive = false
+	removeHook()
+	clearBucket(Conns)
+	clearBucket(CharConns)
+	for p, b in pairs(PlayerConns) do clearBucket(b); PlayerConns[p] = nil end
+	if gui and gui.Parent then pcall(function() gui:Destroy() end) end
+	Env.AERO_DUMPER_CLEANUP = nil
 end
-conn(UIS.InputChanged:Connect(function(i)
-    if active and (i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseMovement) then active(i.Position.X) end
-end))
-conn(UIS.InputEnded:Connect(function(i)
-    if active and (i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1) then active = nil; save() end
-end))
-slider("Дистанция реакции, студы", "range", 5, 40, 1, "%d", 3, 100)
-slider("Реакция (задержка блока), с", "react", 0, 0.3, 0.01, "%.2f", 0, 2)
-slider("Удержание блока, с", "hold", 0.2, 1.5, 0.05, "%.2f", 0.1, 5)
-slider("Окно удара в блок, с", "hitWin", 0.1, 0.8, 0.05, "%.2f", 0.05, 3)
-slider("Дистанция 
