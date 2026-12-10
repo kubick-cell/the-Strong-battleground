@@ -1,4 +1,4 @@
--- Chess Duels | Delta: Stockfish 19 + Lichess Cloud Eval + подсветка клеток
+-- Chess Duels | Delta: два лучших хода (Lichess cloud-eval, запасной stockfish.online) + подсветка клеток
 local Players, HS = game:GetService("Players"), game:GetService("HttpService")
 local PG = Players.LocalPlayer:WaitForChild("PlayerGui")
 local env = (getgenv and getgenv()) or _G
@@ -45,7 +45,6 @@ local function snapshot()
     return cells, mine, { fx = fx, ry = ry, size = size }
 end
 
-local castlingRights = nil
 local function fen(cells, turn)
     local rows = {}
     for r = 8, 1, -1 do
@@ -62,23 +61,19 @@ local function fen(cells, turn)
         if e > 0 then row = row .. e end
         rows[#rows + 1] = row
     end
-    local c = castlingRights
-    if c == nil then
-        c = ""
-        if cells.e1 == "K" then
-            if cells.h1 == "R" then c = c .. "K" end
-            if cells.a1 == "R" then c = c .. "Q" end
-        end
-        if cells.e8 == "k" then
-            if cells.h8 == "r" then c = c .. "k" end
-            if cells.a8 == "r" then c = c .. "q" end
-        end
+    local c = ""
+    if cells.e1 == "K" then
+        if cells.h1 == "R" then c = c .. "K" end
+        if cells.a1 == "R" then c = c .. "Q" end
+    end
+    if cells.e8 == "k" then
+        if cells.h8 == "r" then c = c .. "k" end
+        if cells.a8 == "r" then c = c .. "q" end
     end
     return table.concat(rows, "/") .. " " .. turn .. " " .. (c == "" and "-" or c) .. " - 0 1"
 end
 
--- Очередь хода: определяем цвет реально переместившейся фигуры,
--- а не первую изменившуюся клетку (pairs() не гарантирует порядок).
+-- Очередность: учитываем все 64 клетки, включая пустые клетки.
 local prevCells, turn = nil, nil
 local function colorOf(piece)
     if not piece then return nil end
@@ -91,155 +86,63 @@ end
 local function isInitialPosition(cells)
     return boardKey(cells) == "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
 end
-local function detectMover(oldCells, newCells)
-    -- Считаем исчезнувшие и появившиеся фигуры отдельно по цветам.
-    -- Это устойчивее к pairs() и корректно обрабатывает взятия,
-    -- превращения пешки и рокировку.
-    local moved = { w = false, b = false }
-    local removed = { w = 0, b = 0 }
-    local added = { w = 0, b = 0 }
-    for r = 1, 8 do
-        for i = 1, 8 do
-            local sq = FILES:sub(i, i) .. r
-            local oldPiece, newPiece = oldCells[sq], newCells[sq]
-            if oldPiece ~= newPiece then
-                local oldSide, newSide = colorOf(oldPiece), colorOf(newPiece)
-                if oldSide then removed[oldSide] = removed[oldSide] + 1 end
-                if newSide then added[newSide] = added[newSide] + 1 end
-            end
-        end
-    end
-    for _, side in ipairs({ "w", "b" }) do
-        moved[side] = removed[side] > 0 and added[side] > 0
-    end
-    if moved.w and moved.b then return "both" end -- между снимками успели сделать два хода
-    if moved.w then return "w" end
-    if moved.b then return "b" end
-    return nil -- не угадываем очередь по случайному изменению доски
-end
-local function initializeCastling(cells)
-    local c = ""
-    if cells.e1 == "K" and cells.h1 == "R" then c = c .. "K" end
-    if cells.e1 == "K" and cells.a1 == "R" then c = c .. "Q" end
-    if cells.e8 == "k" and cells.h8 == "r" then c = c .. "k" end
-    if cells.e8 == "k" and cells.a8 == "r" then c = c .. "q" end
-    castlingRights = c
-end
-local function updateCastling(oldCells, newCells)
-    local c = castlingRights or ""
-    if oldCells.e1 == "K" and newCells.e1 ~= "K" then c = c:gsub("K", ""):gsub("Q", "") end
-    if oldCells.e8 == "k" and newCells.e8 ~= "k" then c = c:gsub("k", ""):gsub("q", "") end
-    if oldCells.h1 == "R" and newCells.h1 ~= "R" then c = c:gsub("K", "") end
-    if oldCells.a1 == "R" and newCells.a1 ~= "R" then c = c:gsub("Q", "") end
-    if oldCells.h8 == "r" and newCells.h8 ~= "r" then c = c:gsub("k", "") end
-    if oldCells.a8 == "r" and newCells.a8 ~= "r" then c = c:gsub("q", "") end
-    castlingRights = c
-end
 local function updateTurn(cells, mine)
     if not prevCells then
-        -- Если скрипт запустили с самого начала партии, белые ходят первыми.
-        -- При запуске посреди партии точную очередь без истории ходов узнать нельзя.
+        -- В начальной позиции очередь известна. При запуске посреди партии
+        -- используем цвет игрока как начальное предположение.
         turn = isInitialPosition(cells) and "w" or mine
-        initializeCastling(cells)
     else
-        local mover = detectMover(prevCells, cells)
-        if mover == "w" or mover == "b" then
-            turn = opposite(mover)
-        elseif mover == "both" then
-            -- За время между снимками прошли оба хода; очередь вернулась
-            -- к той же стороне, которая должна была ходить до них.
+        local removed, added = {w=0,b=0}, {w=0,b=0}
+        for r = 1, 8 do
+            for i = 1, 8 do
+                local sq = FILES:sub(i, i) .. r
+                local oldPiece, newPiece = prevCells[sq], cells[sq]
+                if oldPiece ~= newPiece then
+                    local a, b = colorOf(oldPiece), colorOf(newPiece)
+                    if a then removed[a] = removed[a] + 1 end
+                    if b then added[b] = added[b] + 1 end
+                end
+            end
         end
-        -- Если изменение нельзя уверенно классифицировать, сохраняем
-        -- последнюю известную очередь вместо случайного переключения.
-        updateCastling(prevCells, cells)
+        local whiteMoved = removed.w > 0 and added.w > 0
+        local blackMoved = removed.b > 0 and added.b > 0
+        if whiteMoved and not blackMoved then
+            turn = "b"
+        elseif blackMoved and not whiteMoved then
+            turn = "w"
+        elseif whiteMoved and blackMoved then
+            -- Между снимками успели пройти два хода: очередь вернулась
+            -- к стороне, которая должна была ходить до этих двух ходов.
+            -- Не переключаем её наугад.
+        end
     end
     prevCells = table.clone(cells)
     return turn
 end
 
----------------------------------------------------------------- движок: Stockfish 19 + Lichess Cloud Eval
-local function timedCall(fn, timeout)
-    local done, result, err = false, nil, nil
-    task.spawn(function()
-        local okCall, value = pcall(fn)
-        if okCall then result = value else err = value end
-        done = true
-    end)
-    local started = os.clock()
-    while not done and os.clock() - started < timeout do task.wait(0.1) end
-    if not done then return nil, "тайм-аут запроса" end
-    if err then return nil, tostring(err) end
-    return result
-end
-
-local function httpPostJson(url, body)
-    local req = (syn and syn.request) or http_request or request
-    if type(req) ~= "function" then
-        error("эксплойтер не поддерживает HTTP POST")
-    end
-    local response = req({
-        Url = url,
-        Method = "POST",
-        Headers = { ["Content-Type"] = "application/json", ["Accept"] = "application/json" },
-        Body = HS:JSONEncode(body)
-    })
-    if not response then error("пустой HTTP-ответ") end
-    local status = response.StatusCode or response.Status or 200
-    if tonumber(status) and tonumber(status) >= 400 then
-        error("HTTP " .. tostring(status))
-    end
-    local raw = response.Body or response.body
-    if type(raw) ~= "string" or raw == "" then error("пустое тело ответа") end
-    return HS:JSONDecode(raw)
-end
-
-local function stockfish19(f)
-    local data = httpPostJson("https://chess-api.com/v1", {
-        fen = f, variants = 1, depth = 18, maxThinkingTime = 100
-    })
-    if type(data) ~= "table" then error("Stockfish вернул неверный формат") end
-    if type(data.fen) == "string" and data.fen ~= f then
-        error("Stockfish вернул ответ для другой позиции")
-    end
-    local lines = {}
-    local mv = data.lan or data.move
-    if type(mv) == "string" and mv:match("^[a-h][1-8][a-h][1-8][qrbn]?$") then
-        local eval = tonumber(data.eval)
-        local score = data.mate and ("#" .. tostring(data.mate))
-            or (eval and string.format("%+.2f", eval) or "оценка нет")
-        lines[#lines + 1] = { mv = mv, sc = score, src = "Stockfish 19 d" .. tostring(data.depth or "?") }
-    end
-    if #lines > 0 then return lines end
-    error(data.text or "Stockfish 19 не вернул ход")
-end
-
-local function lichessCloud(f)
-    local raw = game:HttpGet("https://lichess.org/api/cloud-eval?fen=" .. HS:UrlEncode(f) .. "&multiPv=2")
-    local res = HS:JSONDecode(raw)
-    if not (res and type(res.pvs) == "table") then error("позиции нет в базе Lichess") end
-    local lines = {}
-    for _, pv in ipairs(res.pvs) do
-        local mv = type(pv.moves) == "string" and pv.moves:match("^%S+")
-        if mv and mv:match("^[a-h][1-8][a-h][1-8][qrbn]?$") then
-            lines[#lines + 1] = {
-                mv = mv,
-                sc = pv.mate and ("#" .. tostring(pv.mate)) or string.format("%+.2f", (tonumber(pv.cp) or 0) / 100),
-                src = "Lichess Cloud d" .. tostring(res.depth or "?")
-            }
-        end
-    end
-    if #lines == 0 then error("Lichess не вернул допустимый ход") end
-    return lines
-end
-
+---------------------------------------------------------------- движок: два хода
 local function ask(f)
-    -- Сначала актуальный Stockfish 19. Если сервис недоступен, пробуем
-    -- облачную базу Lichess; ошибки одного источника не ломают весь цикл.
-    local result, err = timedCall(function() return stockfish19(f) end, 22)
-    if result and #result > 0 then return result end
-    local fallback, err2 = timedCall(function() return lichessCloud(f) end, 12)
-    if fallback and #fallback > 0 then return fallback end
-    return {}, "Stockfish: " .. tostring(err or "ошибка") .. " | Lichess: " .. tostring(err2 or "ошибка")
+    local lines = {}
+    local ok1, res = pcall(function()
+        return HS:JSONDecode(game:HttpGet("https://lichess.org/api/cloud-eval?fen=" .. HS:UrlEncode(f) .. "&multiPv=2"))
+    end)
+    if ok1 and res and res.pvs then
+        for _, pv in ipairs(res.pvs) do
+            local mv = tostring(pv.moves):match("^%S+")
+            if mv then
+                lines[#lines + 1] = { mv = mv, sc = pv.mate and ("#" .. pv.mate) or string.format("%+.2f", (pv.cp or 0) / 100), src = "lichess d" .. tostring(res.depth or "?") }
+            end
+        end
+        if #lines > 0 then return lines end
+    end
+    local ok2, r2 = pcall(function()
+        return HS:JSONDecode(game:HttpGet("https://stockfish.online/api/s/v2.php?fen=" .. HS:UrlEncode(f) .. "&depth=14"))
+    end)
+    if ok2 and r2 and r2.success then
+        local mv = tostring(r2.bestmove):match("bestmove%s+(%S+)")
+        if mv then lines[1] = { mv = mv, sc = r2.mate and ("#" .. r2.mate) or string.format("%+.2f", tonumber(r2.evaluation) or 0), src = "stockfish.online" } end
+    end
+    return lines
 end
 
 ---------------------------------------------------------------- окно и подсветка
@@ -278,10 +181,10 @@ local function box(name, geo, col, tr, stroke)
         BackgroundColor3 = col, BackgroundTransparency = tr, BorderSizePixel = 0, Active = false }, ov)
     if stroke then mk("UIStroke", { Color = col, Thickness = 3 }, f) end
 end
-local function render(lines, geo, who, errText)
+local function render(lines, geo, who)
     clearOv()
     local head = "Ход: " .. (who == "w" and "белые" or "чёрные") .. "  (оценка за белых)"
-    if #lines == 0 then txt.Text = head .. "\n" .. tostring(errText or "движок не вернул ход"); return end
+    if #lines == 0 then txt.Text = head .. "\nнет ответа от движка"; return end
     local out = { head }
     for i, l in ipairs(lines) do
         out[#out + 1] = string.format("%d) %s → %s   %s", i, l.mv:sub(1, 2), l.mv:sub(3, 4), l.sc)
@@ -311,27 +214,17 @@ do
     end)
 end
 
----------------------------------------------------------------- цикл: ждём стабильную позицию, затем считаем только её
+---------------------------------------------------------------- цикл: быстрый опрос, анализ сразу после короткой стабилизации
 local lastKey, stable, lastProc = "", 0, ""
-local requestId = 0
-local retryAfter = 0
-local function currentBoardKey()
-    local c = snapshot()
-    if not c then return nil end
-    return boardKey(c)
-end
-
+local requestId, retryAfter = 0, 0
 task.spawn(function()
     while alive do
-        task.wait(0.05)
+        task.wait(0.10)
         local ok3, e3 = pcall(function()
             if not ON then return end
             local cells, mine, geo = snapshot()
             if not cells then
-                if mine ~= "фигуры двигаются..." then
-                    clearOv()
-                    txt.Text = tostring(mine)
-                end
+                if mine ~= "фигуры двигаются..." then clearOv(); txt.Text = tostring(mine) end
                 return
             end
 
@@ -340,36 +233,29 @@ task.spawn(function()
                 stable = stable + 1
             else
                 lastKey, stable = key, 0
-                requestId = requestId + 1 -- отменяем ответы для старой позиции
+                requestId = requestId + 1
             end
 
-            -- Быстрый опрос позволяет заметить ход игрока до ответа бота.
-            -- Несколько одинаковых снимков подряд дают защиту от анимации.
-            if stable >= 2 and key ~= lastProc and os.clock() >= retryAfter then
+            -- Два одинаковых снимка с интервалом 0.1 с: без секундной задержки.
+            if stable >= 1 and key ~= lastProc and os.clock() >= retryAfter then
                 lastProc = key
                 local who = updateTurn(cells, mine)
                 local f = fen(cells, who)
                 requestId = requestId + 1
-                local myRequest = requestId
+                local thisRequest = requestId
                 local capturedGeo = geo
-                txt.Text = "считаю позицию..."
+                txt.Text = "считаю..."
                 task.spawn(function()
-                    local lines, errText = ask(f)
-                    if not alive or not ON or myRequest ~= requestId or key ~= lastKey then return end
-                    -- Перед показом повторно проверяем, что игра всё ещё на той же позиции.
-                    local freshKey = currentBoardKey()
-                    if freshKey == nil then
-                        lastProc = ""
-                        retryAfter = os.clock() + 1
-                        return
-                    end
-                    if freshKey ~= key then return end
+                    local lines = ask(f) -- Lichess Cloud первым, как в исходном быстром варианте
+                    if not alive or not ON or thisRequest ~= requestId or key ~= lastKey then return end
+                    local freshCells = snapshot()
+                    if not freshCells or boardKey(freshCells) ~= key then return end
                     if #lines == 0 then
-                        txt.Text = "ход не получен; повторю через пару секунд\n" .. tostring(errText)
-                        lastProc = "" -- разрешаем повторить запрос для той же позиции
+                        txt.Text = "нет ответа от движка; повтор через 2 с"
+                        lastProc = ""
                         retryAfter = os.clock() + 2
                     else
-                        render(lines, capturedGeo, who, errText)
+                        render(lines, capturedGeo, who)
                     end
                 end)
             end
