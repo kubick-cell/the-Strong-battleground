@@ -92,31 +92,30 @@ local function isInitialPosition(cells)
     return boardKey(cells) == "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
 end
 local function detectMover(oldCells, newCells)
-    local changed, newColors = {}, {}
+    -- Считаем исчезнувшие и появившиеся фигуры отдельно по цветам.
+    -- Это устойчивее к pairs() и корректно обрабатывает взятия,
+    -- превращения пешки и рокировку.
+    local moved = { w = false, b = false }
+    local removed = { w = 0, b = 0 }
+    local added = { w = 0, b = 0 }
     for r = 1, 8 do
         for i = 1, 8 do
             local sq = FILES:sub(i, i) .. r
-            if oldCells[sq] ~= newCells[sq] then
-                changed[#changed + 1] = sq
-                local nc = colorOf(newCells[sq])
-                if nc then newColors[nc] = true end
+            local oldPiece, newPiece = oldCells[sq], newCells[sq]
+            if oldPiece ~= newPiece then
+                local oldSide, newSide = colorOf(oldPiece), colorOf(newPiece)
+                if oldSide then removed[oldSide] = removed[oldSide] + 1 end
+                if newSide then added[newSide] = added[newSide] + 1 end
             end
         end
     end
-    -- Ищем фигуру, которая исчезла со своей клетки, и фигуру того же
-    -- цвета, появившуюся на другой изменившейся клетке.
-    for _, src in ipairs(changed) do
-        local oldPiece = oldCells[src]
-        local side = colorOf(oldPiece)
-        if side and newColors[side] then
-            for _, dst in ipairs(changed) do
-                if dst ~= src and colorOf(newCells[dst]) == side then
-                    return side
-                end
-            end
-        end
+    for _, side in ipairs({ "w", "b" }) do
+        moved[side] = removed[side] > 0 and added[side] > 0
     end
-    return nil
+    if moved.w and moved.b then return "both" end -- между снимками успели сделать два хода
+    if moved.w then return "w" end
+    if moved.b then return "b" end
+    return nil -- не угадываем очередь по случайному изменению доски
 end
 local function initializeCastling(cells)
     local c = ""
@@ -144,11 +143,14 @@ local function updateTurn(cells, mine)
         initializeCastling(cells)
     else
         local mover = detectMover(prevCells, cells)
-        if mover then
+        if mover == "w" or mover == "b" then
             turn = opposite(mover)
-        elseif boardKey(prevCells) ~= boardKey(cells) then
-            turn = opposite(turn or mine)
+        elseif mover == "both" then
+            -- За время между снимками прошли оба хода; очередь вернулась
+            -- к той же стороне, которая должна была ходить до них.
         end
+        -- Если изменение нельзя уверенно классифицировать, сохраняем
+        -- последнюю известную очередь вместо случайного переключения.
         updateCastling(prevCells, cells)
     end
     prevCells = table.clone(cells)
@@ -195,9 +197,13 @@ local function stockfish19(f)
     local data = httpPostJson("https://chess-api.com/v1", {
         fen = f, variants = 1, depth = 18, maxThinkingTime = 100
     })
+    if type(data) ~= "table" then error("Stockfish вернул неверный формат") end
+    if type(data.fen) == "string" and data.fen ~= f then
+        error("Stockfish вернул ответ для другой позиции")
+    end
     local lines = {}
-    local mv = data.move or data.lan
-    if type(mv) == "string" and mv ~= "" then
+    local mv = data.lan or data.move
+    if type(mv) == "string" and mv:match("^[a-h][1-8][a-h][1-8][qrbn]?$") then
         local eval = tonumber(data.eval)
         local score = data.mate and ("#" .. tostring(data.mate))
             or (eval and string.format("%+.2f", eval) or "оценка нет")
@@ -229,9 +235,9 @@ end
 local function ask(f)
     -- Сначала актуальный Stockfish 19. Если сервис недоступен, пробуем
     -- облачную базу Lichess; ошибки одного источника не ломают весь цикл.
-    local result, err = timedCall(function() return stockfish19(f) end, 14)
+    local result, err = timedCall(function() return stockfish19(f) end, 22)
     if result and #result > 0 then return result end
-    local fallback, err2 = timedCall(function() return lichessCloud(f) end, 9)
+    local fallback, err2 = timedCall(function() return lichessCloud(f) end, 12)
     if fallback and #fallback > 0 then return fallback end
     return {}, "Stockfish: " .. tostring(err or "ошибка") .. " | Lichess: " .. tostring(err2 or "ошибка")
 end
@@ -317,7 +323,7 @@ end
 
 task.spawn(function()
     while alive do
-        task.wait(0.35)
+        task.wait(0.05)
         local ok3, e3 = pcall(function()
             if not ON then return end
             local cells, mine, geo = snapshot()
@@ -337,8 +343,8 @@ task.spawn(function()
                 requestId = requestId + 1 -- отменяем ответы для старой позиции
             end
 
-            -- Два подтверждения после первого обнаружения: доска должна
-            -- простоять неподвижно около секунды.
+            -- Быстрый опрос позволяет заметить ход игрока до ответа бота.
+            -- Несколько одинаковых снимков подряд дают защиту от анимации.
             if stable >= 2 and key ~= lastProc and os.clock() >= retryAfter then
                 lastProc = key
                 local who = updateTurn(cells, mine)
