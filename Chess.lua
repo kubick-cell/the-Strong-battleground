@@ -11,7 +11,7 @@ if env.__CHESSHINT_STOP then pcall(env.__CHESSHINT_STOP) end
 local alive, ON = true, true
 local FILES = "abcdefgh"
 local START_KEY = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
-local SF_DEPTH = 12      -- глубина под 3-мин блиц (можно 9..12)
+local SF_DEPTH = 10      -- глубина под 3-мин блиц (можно 9..12)
 local CA_DEPTH = 10      -- глубина для chess-api.com
 local POLL_DT = 0.05
 
