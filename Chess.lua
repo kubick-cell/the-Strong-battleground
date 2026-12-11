@@ -1,22 +1,19 @@
--- Chess Duels | Delta (быстрый блиц)
+-- Chess Duels | Delta: быстрые подсказки (Lichess cloud-eval параллельно со stockfish d10) + кэш
 local Players, HS = game:GetService("Players"), game:GetService("HttpService")
 local PG = Players.LocalPlayer:WaitForChild("PlayerGui")
 local env = (getgenv and getgenv()) or _G
-local DEPTH = 10 -- 8-9 максимально быстро, 11-12 точнее
 
 local ok, err = pcall(function()
 if env.__CHESSHINT_STOP then pcall(env.__CHESSHINT_STOP) end
 local alive, ON = true, true
 local FILES = "abcdefgh"
-local START_KEY = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
--- ID текстур фигур в Chess Duels (заглавные = белые, строчные = чёрные)
 local MAP = {
     ["115225807911302"] = "P", ["89764885361194"] = "N", ["80281927019132"] = "B", ["103391638779841"] = "R",
     ["118620401880741"] = "Q", ["115164967554779"] = "K",
     ["70452849677091"] = "p", ["136899428984320"] = "n", ["101214090182304"] = "b", ["110879867494108"] = "r",
-    ["94821738771746"] = "q", ["139566358250123"] = "k",
-}
+    ["94821738771746"] = "q", ["139566358250123"] = "k" }
 
+---------------------------------------------------------------- чтение доски
 local function snapshot()
     local b = PG:FindFirstChild("ChessUI")
     for _, n in ipairs({ "Screen", "Root", "Board" }) do b = b and b:FindFirstChild(n) end
@@ -47,7 +44,7 @@ local function snapshot()
     return cells, mine, { fx = fx, ry = ry, size = size }
 end
 
-local function boardKey(cells)
+local function fen(cells, turn)
     local rows = {}
     for r = 8, 1, -1 do
         local row, e = "", 0
@@ -63,10 +60,6 @@ local function boardKey(cells)
         if e > 0 then row = row .. e end
         rows[#rows + 1] = row
     end
-    return table.concat(rows, "/")
-end
-
-local function fen(key, cells, turn)
     local c = ""
     if cells.e1 == "K" then
         if cells.h1 == "R" then c = c .. "K" end
@@ -76,24 +69,54 @@ local function fen(key, cells, turn)
         if cells.h8 == "r" then c = c .. "k" end
         if cells.a8 == "r" then c = c .. "q" end
     end
-    return key .. " " .. turn .. " " .. (c == "" and "-" or c) .. " - 0 1"
+    return table.concat(rows, "/") .. " " .. turn .. " " .. (c == "" and "-" or c) .. " - 0 1"
 end
 
-local cache, cacheN, lichessMiss = {}, 0, 0
-local function saveCache(f, lines)
-    if cacheN > 150 then table.clear(cache); cacheN = 0 end
-    cache[f] = lines; cacheN = cacheN + 1
-    return lines
+local prevCells, turn = nil, nil
+local function colorOf(piece) if not piece then return nil end return piece:match("%u") and "w" or "b" end
+local function boardKey(cells) return fen(cells, "w"):match("^%S+") end
+local function isInitialPosition(cells)
+    return boardKey(cells) == "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
+end
+local function updateTurn(cells, mine)
+    if not prevCells then
+        turn = isInitialPosition(cells) and "w" or mine
+    else
+        -- итерируем только занятые клетки (обычно ~32 вместо 64)
+        local removed, added = { w = 0, b = 0 }, { w = 0, b = 0 }
+        for sq, oldPiece in pairs(prevCells) do
+            local newPiece = cells[sq]
+            if oldPiece ~= newPiece then
+                local a, b = colorOf(oldPiece), colorOf(newPiece)
+                if a then removed[a] = removed[a] + 1 end
+                if b then added[b] = added[b] + 1 end
+            end
+        end
+        for sq, newPiece in pairs(cells) do
+            if prevCells[sq] == nil then
+                local b = colorOf(newPiece)
+                if b then added[b] = added[b] + 1 end
+            end
+        end
+        local whiteMoved = removed.w > 0 and added.w > 0
+        local blackMoved = removed.b > 0 and added.b > 0
+        if whiteMoved and not blackMoved then turn = "b"
+        elseif blackMoved and not whiteMoved then turn = "w" end
+        -- если прошло 2 хода — не угадываем
+    end
+    prevCells = table.clone(cells)
+    return turn
 end
 
+---------------------------------------------------------------- движок: Lichess первым, stockfish d10 параллельно
 local function ask(f)
-    if cache[f] then return cache[f] end
-    local enc = HS:UrlEncode(f)
-    if lichessMiss < 2 then
+    local result, done, lichessDone = nil, false, false
+
+    task.spawn(function()
         local ok1, res = pcall(function()
-            return HS:JSONDecode(game:HttpGet("https://lichess.org/api/cloud-eval?fen=" .. enc .. "&multiPv=2"))
+            return HS:JSONDecode(game:HttpGet("https://lichess.org/api/cloud-eval?fen=" .. HS:UrlEncode(f) .. "&multiPv=2"))
         end)
-        if ok1 and res and res.pvs and #res.pvs > 0 then
+        if ok1 and res and res.pvs and not done then
             local lines = {}
             for _, pv in ipairs(res.pvs) do
                 local mv = tostring(pv.moves):match("^%S+")
@@ -101,22 +124,49 @@ local function ask(f)
                     lines[#lines + 1] = { mv = mv, sc = pv.mate and ("#" .. pv.mate) or string.format("%+.2f", (pv.cp or 0) / 100), src = "lichess d" .. tostring(res.depth or "?") }
                 end
             end
-            if #lines > 0 then lichessMiss = 0; return saveCache(f, lines) end
+            if #lines > 0 and not done then result, done = lines, true end
         end
-        lichessMiss = lichessMiss + 1
-    end
-    local ok2, r2 = pcall(function()
-        return HS:JSONDecode(game:HttpGet("https://stockfish.online/api/s/v2.php?fen=" .. enc .. "&depth=" .. DEPTH))
+        lichessDone = true
     end)
-    if ok2 and r2 and r2.success then
-        local mv = tostring(r2.bestmove):match("bestmove%s+(%S+)")
-        if mv then
-            return saveCache(f, { { mv = mv, sc = r2.mate and ("#" .. r2.mate) or string.format("%+.2f", tonumber(r2.evaluation) or 0), src = "sf d" .. DEPTH } })
+
+    -- даём lichess 0.15с (кэш обычно отвечает быстрее); иначе параллельно стартует stockfish
+    local t0 = os.clock()
+    while not done and not lichessDone and os.clock() - t0 < 0.15 do task.wait(0.02) end
+    if done then return result end
+
+    task.spawn(function()
+        local ok2, r2 = pcall(function()
+            return HS:JSONDecode(game:HttpGet("https://stockfish.online/api/s/v2.php?fen=" .. HS:UrlEncode(f) .. "&depth=10"))
+        end)
+        if ok2 and r2 and r2.success and not done then
+            local mv = tostring(r2.bestmove):match("bestmove%s+(%S+)")
+            if mv then
+                result = { { mv = mv, sc = r2.mate and ("#" .. r2.mate) or string.format("%+.2f", tonumber(r2.evaluation) or 0), src = "stockfish d10" } }
+                done = true
+            end
         end
-    end
-    return {}
+    end)
+
+    local t1 = os.clock()
+    while not done and os.clock() - t1 < 4 do task.wait(0.03) end
+    return result or {}
 end
 
+-- кэш ответов по полному FEN (включая очередь)
+local cache = {}
+local function cachedAsk(f)
+    local hit = cache[f]
+    if hit then return hit end
+    local lines = ask(f)
+    if #lines > 0 then
+        cache[f] = lines
+        local n = 0; for _ in pairs(cache) do n = n + 1 end
+        if n > 128 then for k in pairs(cache) do cache[k] = nil; break end end
+    end
+    return lines
+end
+
+---------------------------------------------------------------- окно и подсветка
 local function mk(c, p, par)
     local o = Instance.new(c)
     for k, v in pairs(p) do o[k] = v end
@@ -138,6 +188,13 @@ local txt = mk("TextLabel", { Size = UDim2.new(1, 0, 0, 64), BackgroundTranspare
     TextYAlignment = Enum.TextYAlignment.Top, LayoutOrder = 2, Text = "жду доску..." }, win)
 
 local function clearOv() for _, c in ipairs(ov:GetChildren()) do c:Destroy() end end
+tg.MouseButton1Click:Connect(function()
+    ON = not ON
+    tg.Text = "Подсказки: " .. (ON and "ВКЛ" or "ВЫКЛ")
+    tg.BackgroundColor3 = ON and Color3.fromRGB(40, 120, 70) or Color3.fromRGB(120, 50, 50)
+    if not ON then clearOv(); txt.Text = "выкл" end
+end)
+
 local function box(name, geo, col, tr, stroke)
     local x, y = geo.fx[name:sub(1, 1)], geo.ry[name:sub(2, 2)]
     if not (x and y) then return end
@@ -147,10 +204,11 @@ local function box(name, geo, col, tr, stroke)
 end
 local function render(lines, geo, who)
     clearOv()
-    local out = { "Твой ход (" .. (who == "w" and "белые" or "чёрные") .. ")" }
+    local head = "Ход: " .. (who == "w" and "белые" or "чёрные") .. "  (оценка за белых)"
+    if #lines == 0 then txt.Text = head .. "\nнет ответа от движка"; return end
+    local out = { head }
     for i, l in ipairs(lines) do
-        local promo = #l.mv >= 5 and ("=" .. l.mv:sub(5, 5):upper()) or ""
-        out[#out + 1] = string.format("%d) %s → %s%s   %s", i, l.mv:sub(1, 2), l.mv:sub(3, 4), promo, l.sc)
+        out[#out + 1] = string.format("%d) %s → %s   %s", i, l.mv:sub(1, 2), l.mv:sub(3, 4), l.sc)
         local col = i == 1 and Color3.fromRGB(60, 200, 90) or Color3.fromRGB(240, 200, 60)
         box(l.mv:sub(1, 2), geo, col, 0.7, true)
         box(l.mv:sub(3, 4), geo, col, 0.45, false)
@@ -159,6 +217,7 @@ local function render(lines, geo, who)
     txt.Text = table.concat(out, "\n")
 end
 
+-- перетаскивание панели
 do
     local d, sp, si
     txt.Active = true
@@ -176,16 +235,9 @@ do
     end)
 end
 
-local prevCells, lastKey, lastProc, stable = nil, "", "", 0
-local reqId, retryAfter = 0, 0
-tg.MouseButton1Click:Connect(function()
-    ON = not ON
-    tg.Text = "Подсказки: " .. (ON and "ВКЛ" or "ВЫКЛ")
-    tg.BackgroundColor3 = ON and Color3.fromRGB(40, 120, 70) or Color3.fromRGB(120, 50, 50)
-    reqId = reqId + 1
-    if not ON then clearOv(); txt.Text = "выкл" else prevCells, lastProc, retryAfter = nil, "", 0 end
-end)
-
+---------------------------------------------------------------- цикл: опрос 0.05с
+local lastKey, stable, lastProc = "", 0, ""
+local requestId, retryAfter = 0, 0
 task.spawn(function()
     while alive do
         task.wait(0.05)
@@ -193,67 +245,44 @@ task.spawn(function()
             if not ON then return end
             local cells, mine, geo = snapshot()
             if not cells then
-                if mine ~= "фигуры двигаются..." then
-                    clearOv(); txt.Text = tostring(mine)
-                    prevCells, lastKey, lastProc, stable, lichessMiss = nil, "", "", 0, 0
-                end
+                if mine ~= "фигуры двигаются..." then clearOv(); txt.Text = tostring(mine) end
                 return
             end
+
             local key = boardKey(cells)
-            if key == lastKey then
-                stable = stable + 1
-            else
-                lastKey, stable = key, 0
-                reqId = reqId + 1
-                return
-            end
-            if stable < 1 or key == lastProc or os.clock() < retryAfter then return end
+            if key == lastKey then stable = stable + 1 else lastKey, stable = key, 0; requestId = requestId + 1 end
 
-            lastProc = key
-            local myMove = false
-            if key == START_KEY then
-                lichessMiss = 0
-                myMove = (mine == "w")
-            elseif not prevCells then
-                myMove = true
-            else
-                local wLand, bLand = false, false
-                for sq, p in pairs(cells) do
-                    if prevCells[sq] ~= p then
-                        if p:byte() < 97 then wLand = true else bLand = true end
+            if stable >= 1 and key ~= lastProc and os.clock() >= retryAfter then
+                lastProc = key
+                local who = updateTurn(cells, mine)
+                local f = fen(cells, who)
+                requestId = requestId + 1
+                local thisRequest = requestId
+                local capturedGeo = geo
+                txt.Text = "считаю..."
+                task.spawn(function()
+                    local lines = cachedAsk(f)
+                    if not alive or not ON or thisRequest ~= requestId or key ~= lastKey then return end
+                    local freshCells = snapshot()
+                    if not freshCells or boardKey(freshCells) ~= key then return end
+                    if #lines == 0 then
+                        txt.Text = "нет ответа от движка; повтор через 2 с"
+                        lastProc = ""
+                        retryAfter = os.clock() + 2
+                    else
+                        render(lines, capturedGeo, who)
                     end
-                end
-                local myLand = (mine == "w") and wLand or bLand
-                local oppLand = (mine == "w") and bLand or wLand
-                myMove = oppLand or not myLand
+                end)
             end
-            prevCells = table.clone(cells)
-
-            if not myMove then
-                clearOv(); txt.Text = "ход соперника..."
-                return
-            end
-
-            local f = fen(key, cells, mine)
-            reqId = reqId + 1
-            local thisReq, capturedGeo = reqId, geo
-            txt.Text = "считаю..."
-            task.spawn(function()
-                local lines = ask(f)
-                if not alive or not ON or thisReq ~= reqId then return end
-                if #lines == 0 then
-                    txt.Text = "нет ответа; повтор через 1.5 с"
-                    lastProc = ""; retryAfter = os.clock() + 1.5
-                else
-                    render(lines, capturedGeo, mine)
-                end
-            end)
         end)
-        if not ok3 then txt.Text = "ошибка: " .. tostring(e3):sub(1, 90) end
+        if not ok3 then txt.Text = "ошибка чтения доски: " .. tostring(e3):sub(1, 90) end
     end
 end)
 
-env.__CHESSHINT_STOP = function() alive = false; pcall(function() g:Destroy() end) end
+env.__CHESSHINT_STOP = function()
+    alive = false
+    pcall(function() g:Destroy() end)
+end
 end)
 
 if not ok then
