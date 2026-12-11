@@ -1,4 +1,4 @@
--- Chess Duels | Delta: быстрые подсказки (Lichess cloud-eval параллельно со stockfish d10) + кэш
+-- Chess Duels | Delta: быстрые подсказки (Lichess + chess-api.com, кэш)
 local Players, HS = game:GetService("Players"), game:GetService("HttpService")
 local PG = Players.LocalPlayer:WaitForChild("PlayerGui")
 local env = (getgenv and getgenv()) or _G
@@ -82,7 +82,6 @@ local function updateTurn(cells, mine)
     if not prevCells then
         turn = isInitialPosition(cells) and "w" or mine
     else
-        -- итерируем только занятые клетки (обычно ~32 вместо 64)
         local removed, added = { w = 0, b = 0 }, { w = 0, b = 0 }
         for sq, oldPiece in pairs(prevCells) do
             local newPiece = cells[sq]
@@ -102,57 +101,79 @@ local function updateTurn(cells, mine)
         local blackMoved = removed.b > 0 and added.b > 0
         if whiteMoved and not blackMoved then turn = "b"
         elseif blackMoved and not whiteMoved then turn = "w" end
-        -- если прошло 2 хода — не угадываем
     end
     prevCells = table.clone(cells)
     return turn
 end
 
----------------------------------------------------------------- движок: Lichess первым, stockfish d10 параллельно
+---------------------------------------------------------------- движок: Lichess → chess-api.com
 local function ask(f)
-    local result, done, lichessDone = nil, false, false
+    local result, done = nil, false
 
+    -- 1. Lichess cloud-eval: мгновенно, пока идёт теория
     task.spawn(function()
         local ok1, res = pcall(function()
-            return HS:JSONDecode(game:HttpGet("https://lichess.org/api/cloud-eval?fen=" .. HS:UrlEncode(f) .. "&multiPv=2"))
+            return HS:JSONDecode(game:HttpGet(
+                "https://lichess.org/api/cloud-eval?fen=" .. HS:UrlEncode(f) .. "&multiPv=2"
+            ))
         end)
         if ok1 and res and res.pvs and not done then
             local lines = {}
             for _, pv in ipairs(res.pvs) do
                 local mv = tostring(pv.moves):match("^%S+")
                 if mv then
-                    lines[#lines + 1] = { mv = mv, sc = pv.mate and ("#" .. pv.mate) or string.format("%+.2f", (pv.cp or 0) / 100), src = "lichess d" .. tostring(res.depth or "?") }
+                    lines[#lines + 1] = {
+                        mv = mv,
+                        sc = pv.mate and ("#" .. pv.mate) or string.format("%+.2f", (pv.cp or 0) / 100),
+                        src = "lichess d" .. tostring(res.depth or "?")
+                    }
                 end
             end
             if #lines > 0 and not done then result, done = lines, true end
         end
-        lichessDone = true
     end)
 
-    -- даём lichess 0.15с (кэш обычно отвечает быстрее); иначе параллельно стартует stockfish
+    -- ждём Lichess максимум 0.8с
     local t0 = os.clock()
-    while not done and not lichessDone and os.clock() - t0 < 0.15 do task.wait(0.02) end
+    while not done and os.clock() - t0 < 0.8 do task.wait(0.02) end
     if done then return result end
 
+    -- 2. chess-api.com: Stockfish без ключа, быстрее stockfish.online
     task.spawn(function()
-        local ok2, r2 = pcall(function()
-            return HS:JSONDecode(game:HttpGet("https://stockfish.online/api/s/v2.php?fen=" .. HS:UrlEncode(f) .. "&depth=10"))
+        local ok2, res = pcall(function()
+            return HS:HttpPost(
+                "https://chess-api.com/v1",
+                HS:JSONEncode({ fen = f, depth = 12 }),
+                Enum.HttpContentType.ApplicationJson
+            )
         end)
-        if ok2 and r2 and r2.success and not done then
-            local mv = tostring(r2.bestmove):match("bestmove%s+(%S+)")
-            if mv then
-                result = { { mv = mv, sc = r2.mate and ("#" .. r2.mate) or string.format("%+.2f", tonumber(r2.evaluation) or 0), src = "stockfish d10" } }
+        if ok2 and res and not done then
+            local dec = type(res) == "string" and HS:JSONDecode(res) or res
+            if dec and dec.move and not done then
+                -- поддержка разных вариантов формата ответа
+                local sc
+                if dec.mate then
+                    sc = "#" .. tostring(dec.mate)
+                elseif dec.eval ~= nil then
+                    sc = string.format("%+.2f", tonumber(dec.eval) or 0)
+                elseif dec.centipawns ~= nil then
+                    sc = string.format("%+.2f", (tonumber(dec.centipawns) or 0) / 100)
+                else
+                    sc = "?"
+                end
+                result = { { mv = tostring(dec.move):sub(1, 4), sc = sc, src = "chess-api d12" } }
                 done = true
             end
         end
     end)
 
-    local t1 = os.clock()
-    while not done and os.clock() - t1 < 4 do task.wait(0.03) end
+    -- ждём fallback максимум 3с
+    t0 = os.clock()
+    while not done and os.clock() - t0 < 3 do task.wait(0.02) end
     return result or {}
 end
 
--- кэш ответов по полному FEN (включая очередь)
+-- кэш по полному FEN (включая очередь)
 local cache = {}
 local function cachedAsk(f)
     local hit = cache[f]
