@@ -123,6 +123,9 @@ end
 ---------------------------------------------------------------- движок: два хода
 local function ask(f)
     local lines = {}
+    local lichessError = nil
+
+    -- Lichess Cloud Eval — это кэш готовых анализов, а не расчёт любой позиции.
     local ok1, res = pcall(function()
         return HS:JSONDecode(game:HttpGet("https://lichess.org/api/cloud-eval?fen=" .. HS:UrlEncode(f) .. "&multiPv=2"))
     end)
@@ -134,15 +137,34 @@ local function ask(f)
             end
         end
         if #lines > 0 then return lines end
+    elseif not ok1 then
+        lichessError = tostring(res)
     end
+
+    -- У Stockfish Online максимальная глубина — 15. Значение 18
+    -- приводило к отказу API именно после промаха кэша Lichess.
     local ok2, r2 = pcall(function()
-        return HS:JSONDecode(game:HttpGet("https://stockfish.online/api/s/v2.php?fen=" .. HS:UrlEncode(f) .. "&depth=18"))
+        local url = "https://stockfish.online/api/s/v2.php?fen=" .. HS:UrlEncode(f) .. "&depth=15"
+        return HS:JSONDecode(game:HttpGet(url))
     end)
-    if ok2 and r2 and r2.success then
-        local mv = tostring(r2.bestmove):match("bestmove%s+(%S+)")
-        if mv then lines[1] = { mv = mv, sc = r2.mate and ("#" .. r2.mate) or string.format("%+.2f", tonumber(r2.evaluation) or 0), src = "stockfish.online" } end
+    if ok2 and r2 and r2.success == true and type(r2.bestmove) == "string" then
+        local mv = r2.bestmove:match("bestmove%s+(%S+)")
+        if mv then
+            lines[1] = { mv = mv, sc = r2.mate and ("#" .. r2.mate) or string.format("%+.2f", tonumber(r2.evaluation) or 0), src = "stockfish.online d15" }
+            return lines
+        end
+        return lines, "Stockfish Online вернул ответ без корректного bestmove"
     end
-    return lines
+
+    local detail
+    if not ok2 then
+        detail = tostring(r2)
+    elseif type(r2) == "table" then
+        detail = tostring(r2.error or r2.data or r2.message or "success=false / bestmove отсутствует")
+    else
+        detail = "неожиданный ответ API"
+    end
+    return lines, "Stockfish: " .. detail .. (lichessError and ("; Lichess: " .. lichessError) or "")
 end
 
 ---------------------------------------------------------------- окно и подсветка
@@ -259,12 +281,12 @@ task.spawn(function()
                 local capturedGeo = geo
                 txt.Text = "считаю..."
                 task.spawn(function()
-                    local lines = ask(f) -- Lichess Cloud первым, как в исходном быстром варианте
+                    local lines, engineError = ask(f) -- Lichess Cloud, затем Stockfish Online
                     if not alive or not ON or thisRequest ~= requestId or key ~= lastKey then return end
                     local freshCells = snapshot()
                     if not freshCells or boardKey(freshCells) ~= key then return end
                     if #lines == 0 then
-                        txt.Text = "нет ответа от движка; повтор через 2 с"
+                        txt.Text = "движок не ответил: " .. tostring(engineError or "неизвестная ошибка"):sub(1, 150) .. "\nповтор через 2 с"
                         lastProc = ""
                         retryAfter = os.clock() + 2
                     else
