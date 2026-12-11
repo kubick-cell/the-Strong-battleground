@@ -1,4 +1,4 @@
--- Chess Duels | Delta: быстрые подсказки (Lichess + chess-api.com, кэш)
+-- Chess Duels | Delta: два лучших хода (Lichess cloud-eval, запасной stockfish.online) + подсветка клеток
 local Players, HS = game:GetService("Players"), game:GetService("HttpService")
 local PG = Players.LocalPlayer:WaitForChild("PlayerGui")
 local env = (getgenv and getgenv()) or _G
@@ -7,6 +7,7 @@ local ok, err = pcall(function()
 if env.__CHESSHINT_STOP then pcall(env.__CHESSHINT_STOP) end
 local alive, ON = true, true
 local FILES = "abcdefgh"
+-- картинки фигур из дампа: заглавные - белые, строчные - чёрные
 local MAP = {
     ["115225807911302"] = "P", ["89764885361194"] = "N", ["80281927019132"] = "B", ["103391638779841"] = "R",
     ["118620401880741"] = "Q", ["115164967554779"] = "K",
@@ -27,7 +28,7 @@ local function snapshot()
         if f and f:IsA("TextLabel") then fx[f.Text] = c.AbsolutePosition.X end
     end
     if not (ry["1"] and ry["8"] and fx.a and fx.h) then return nil, "нет подписей клеток" end
-    local mine = (ry["1"] > ry["8"]) and "w" or "b"
+    local mine = (ry["1"] > ry["8"]) and "w" or "b" -- кто внизу экрана, тот и я
     local cells, unknown = {}, nil
     for _, p in ipairs(pcs:GetChildren()) do
         if p:IsA("ImageLabel") and p.Visible then
@@ -72,117 +73,74 @@ local function fen(cells, turn)
     return table.concat(rows, "/") .. " " .. turn .. " " .. (c == "" and "-" or c) .. " - 0 1"
 end
 
+-- Очередность: учитываем все 64 клетки, включая пустые клетки.
 local prevCells, turn = nil, nil
-local function colorOf(piece) if not piece then return nil end return piece:match("%u") and "w" or "b" end
-local function boardKey(cells) return fen(cells, "w"):match("^%S+") end
+local function colorOf(piece)
+    if not piece then return nil end
+    return piece:match("%u") and "w" or "b"
+end
+local function opposite(side) return side == "w" and "b" or "w" end
+local function boardKey(cells)
+    return fen(cells, "w"):match("^%S+")
+end
 local function isInitialPosition(cells)
     return boardKey(cells) == "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
 end
 local function updateTurn(cells, mine)
     if not prevCells then
+        -- В начальной позиции очередь известна. При запуске посреди партии
+        -- используем цвет игрока как начальное предположение.
         turn = isInitialPosition(cells) and "w" or mine
     else
-        local removed, added = { w = 0, b = 0 }, { w = 0, b = 0 }
-        for sq, oldPiece in pairs(prevCells) do
-            local newPiece = cells[sq]
-            if oldPiece ~= newPiece then
-                local a, b = colorOf(oldPiece), colorOf(newPiece)
-                if a then removed[a] = removed[a] + 1 end
-                if b then added[b] = added[b] + 1 end
-            end
-        end
-        for sq, newPiece in pairs(cells) do
-            if prevCells[sq] == nil then
-                local b = colorOf(newPiece)
-                if b then added[b] = added[b] + 1 end
+        local removed, added = {w=0,b=0}, {w=0,b=0}
+        for r = 1, 8 do
+            for i = 1, 8 do
+                local sq = FILES:sub(i, i) .. r
+                local oldPiece, newPiece = prevCells[sq], cells[sq]
+                if oldPiece ~= newPiece then
+                    local a, b = colorOf(oldPiece), colorOf(newPiece)
+                    if a then removed[a] = removed[a] + 1 end
+                    if b then added[b] = added[b] + 1 end
+                end
             end
         end
         local whiteMoved = removed.w > 0 and added.w > 0
         local blackMoved = removed.b > 0 and added.b > 0
-        if whiteMoved and not blackMoved then turn = "b"
-        elseif blackMoved and not whiteMoved then turn = "w" end
+        if whiteMoved and not blackMoved then
+            turn = "b"
+        elseif blackMoved and not whiteMoved then
+            turn = "w"
+        elseif whiteMoved and blackMoved then
+            -- Между снимками успели пройти два хода: очередь вернулась
+            -- к стороне, которая должна была ходить до этих двух ходов.
+            -- Не переключаем её наугад.
+        end
     end
     prevCells = table.clone(cells)
     return turn
 end
 
----------------------------------------------------------------- движок: Lichess → chess-api.com
+---------------------------------------------------------------- движок: два хода
 local function ask(f)
-    local result, done = nil, false
-
-    -- 1. Lichess cloud-eval: мгновенно, пока идёт теория
-    task.spawn(function()
-        local ok1, res = pcall(function()
-            return HS:JSONDecode(game:HttpGet(
-                "https://lichess.org/api/cloud-eval?fen=" .. HS:UrlEncode(f) .. "&multiPv=2"
-            ))
-        end)
-        if ok1 and res and res.pvs and not done then
-            local lines = {}
-            for _, pv in ipairs(res.pvs) do
-                local mv = tostring(pv.moves):match("^%S+")
-                if mv then
-                    lines[#lines + 1] = {
-                        mv = mv,
-                        sc = pv.mate and ("#" .. pv.mate) or string.format("%+.2f", (pv.cp or 0) / 100),
-                        src = "lichess d" .. tostring(res.depth or "?")
-                    }
-                end
-            end
-            if #lines > 0 and not done then result, done = lines, true end
-        end
+    local lines = {}
+    local ok1, res = pcall(function()
+        return HS:JSONDecode(game:HttpGet("https://lichess.org/api/cloud-eval?fen=" .. HS:UrlEncode(f) .. "&multiPv=2"))
     end)
-
-    -- ждём Lichess максимум 0.8с
-    local t0 = os.clock()
-    while not done and os.clock() - t0 < 0.8 do task.wait(0.02) end
-    if done then return result end
-
-    -- 2. chess-api.com: Stockfish без ключа, быстрее stockfish.online
-    task.spawn(function()
-        local ok2, res = pcall(function()
-            return HS:HttpPost(
-                "https://chess-api.com/v1",
-                HS:JSONEncode({ fen = f, depth = 12 }),
-                Enum.HttpContentType.ApplicationJson
-            )
-        end)
-        if ok2 and res and not done then
-            local dec = type(res) == "string" and HS:JSONDecode(res) or res
-            if dec and dec.move and not done then
-                -- поддержка разных вариантов формата ответа
-                local sc
-                if dec.mate then
-                    sc = "#" .. tostring(dec.mate)
-                elseif dec.eval ~= nil then
-                    sc = string.format("%+.2f", tonumber(dec.eval) or 0)
-                elseif dec.centipawns ~= nil then
-                    sc = string.format("%+.2f", (tonumber(dec.centipawns) or 0) / 100)
-                else
-                    sc = "?"
-                end
-                result = { { mv = tostring(dec.move):sub(1, 4), sc = sc, src = "chess-api d12" } }
-                done = true
+    if ok1 and res and res.pvs then
+        for _, pv in ipairs(res.pvs) do
+            local mv = tostring(pv.moves):match("^%S+")
+            if mv then
+                lines[#lines + 1] = { mv = mv, sc = pv.mate and ("#" .. pv.mate) or string.format("%+.2f", (pv.cp or 0) / 100), src = "lichess d" .. tostring(res.depth or "?") }
             end
         end
+        if #lines > 0 then return lines end
+    end
+    local ok2, r2 = pcall(function()
+        return HS:JSONDecode(game:HttpGet("https://stockfish.online/api/s/v2.php?fen=" .. HS:UrlEncode(f) .. "&depth=14"))
     end)
-
-    -- ждём fallback максимум 3с
-    t0 = os.clock()
-    while not done and os.clock() - t0 < 3 do task.wait(0.02) end
-    return result or {}
-end
-
--- кэш по полному FEN (включая очередь)
-local cache = {}
-local function cachedAsk(f)
-    local hit = cache[f]
-    if hit then return hit end
-    local lines = ask(f)
-    if #lines > 0 then
-        cache[f] = lines
-        local n = 0; for _ in pairs(cache) do n = n + 1 end
-        if n > 128 then for k in pairs(cache) do cache[k] = nil; break end end
+    if ok2 and r2 and r2.success then
+        local mv = tostring(r2.bestmove):match("bestmove%s+(%S+)")
+        if mv then lines[1] = { mv = mv, sc = r2.mate and ("#" .. r2.mate) or string.format("%+.2f", tonumber(r2.evaluation) or 0), src = "stockfish.online" } end
     end
     return lines
 end
@@ -256,12 +214,12 @@ do
     end)
 end
 
----------------------------------------------------------------- цикл: опрос 0.05с
+---------------------------------------------------------------- цикл: быстрый опрос, анализ сразу после короткой стабилизации
 local lastKey, stable, lastProc = "", 0, ""
 local requestId, retryAfter = 0, 0
 task.spawn(function()
     while alive do
-        task.wait(0.05)
+        task.wait(0.10)
         local ok3, e3 = pcall(function()
             if not ON then return end
             local cells, mine, geo = snapshot()
@@ -271,8 +229,14 @@ task.spawn(function()
             end
 
             local key = boardKey(cells)
-            if key == lastKey then stable = stable + 1 else lastKey, stable = key, 0; requestId = requestId + 1 end
+            if key == lastKey then
+                stable = stable + 1
+            else
+                lastKey, stable = key, 0
+                requestId = requestId + 1
+            end
 
+            -- Два одинаковых снимка с интервалом 0.1 с: без секундной задержки.
             if stable >= 1 and key ~= lastProc and os.clock() >= retryAfter then
                 lastProc = key
                 local who = updateTurn(cells, mine)
@@ -282,7 +246,7 @@ task.spawn(function()
                 local capturedGeo = geo
                 txt.Text = "считаю..."
                 task.spawn(function()
-                    local lines = cachedAsk(f)
+                    local lines = ask(f) -- Lichess Cloud первым, как в исходном быстром варианте
                     if not alive or not ON or thisRequest ~= requestId or key ~= lastKey then return end
                     local freshCells = snapshot()
                     if not freshCells or boardKey(freshCells) ~= key then return end
