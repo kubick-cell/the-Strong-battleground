@@ -7,7 +7,7 @@ local ok, err = pcall(function()
 if env.__CHESSHINT_STOP then pcall(env.__CHESSHINT_STOP) end
 local alive, ON = true, true
 local FILES = "abcdefgh"
-local DEPTH = 10 -- оптимально по скорости (300-600 мс); при желании можно поднять до 11
+local DEPTH = 11 -- оптимально по скорости (300-600 мс); при желании можно поднять до 11
 local geoC, geoT = nil, 0
 
 -- картинки фигур из дампа: заглавные - белые, строчные - чёрные
