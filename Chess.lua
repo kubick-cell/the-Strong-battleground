@@ -1,13 +1,14 @@
--- Chess Duels | Delta: два лучших хода, быстрая версия: параллельные запросы, кэш, предзагрузка, tablebase
+-- Chess Duels | Delta: быстрая версия (chess-api.com + lichess + tablebase + умный prefetch)
 local Players, HS = game:GetService("Players"), game:GetService("HttpService")
 local PG = Players.LocalPlayer:WaitForChild("PlayerGui")
 local env = (getgenv and getgenv()) or _G
+local reqFn = request or http_request or (http and http.request) or (syn and syn.request)
 
 local ok, err = pcall(function()
 if env.__CHESSHINT_STOP then pcall(env.__CHESSHINT_STOP) end
 local alive, ON = true, true
 local FILES = "abcdefgh"
-local DEPTH = 11 -- глубина stockfish.online: меньше = быстрее (для блица 10-12 достаточно)
+local DEPTH = 12 -- для chess-api.com 12-13 быстро; для запасного stockfish.online ограничено до 11
 local geoC, geoT = nil, 0
 -- картинки фигур из дампа: заглавные - белые, строчные - чёрные
 local MAP = {
@@ -36,7 +37,7 @@ local function snapshot()
         if not (ry["1"] and ry["8"] and fx.a and fx.h) then return nil, "нет подписей клеток" end
         geoC, geoT = { fx = fx, ry = ry, size = size }, os.clock()
     end
-    local mine = (ry["1"] > ry["8"]) and "w" or "b" -- кто внизу экрана, тот и я
+    local mine = (ry["1"] > ry["8"]) and "w" or "b"
     local cells, unknown = {}, nil
     for _, p in ipairs(pcs:GetChildren()) do
         if p:IsA("ImageLabel") and p.Visible then
@@ -81,7 +82,7 @@ local function fen(cells, turn)
     return table.concat(rows, "/") .. " " .. turn .. " " .. (c == "" and "-" or c) .. " - 0 1"
 end
 
--- Очередность: учитываем все 64 клетки, включая пустые клетки.
+-- Очередность хода
 local prevCells, turn = nil, nil
 local function colorOf(piece)
     if not piece then return nil end
@@ -96,8 +97,6 @@ local function isInitialPosition(cells)
 end
 local function updateTurn(cells, mine)
     if not prevCells then
-        -- В начальной позиции очередь известна. При запуске посреди партии
-        -- используем цвет игрока как начальное предположение.
         turn = isInitialPosition(cells) and "w" or mine
     else
         local removed, added = {w=0,b=0}, {w=0,b=0}
@@ -118,19 +117,16 @@ local function updateTurn(cells, mine)
             turn = "b"
         elseif blackMoved and not whiteMoved then
             turn = "w"
-        elseif whiteMoved and blackMoved then
-            -- Между снимками успели пройти два хода: очередь вернулась
-            -- к стороне, которая должна была ходить до этих двух ходов.
-            -- Не переключаем её наугад.
         end
     end
     prevCells = table.clone(cells)
     return turn
 end
 
----------------------------------------------------------------- движок: параллельные запросы, кэш, tablebase, предзагрузка
+---------------------------------------------------------------- движок: chess-api.com + lichess + tablebase + fallback
 local cache, inflight, ncache = {}, {}, 0
 local function countPieces(c) local n = 0; for _ in pairs(c) do n = n + 1 end; return n end
+
 local function parseCloud(r)
     if not (r and r.pvs) then return end
     local l = {}
@@ -140,11 +136,21 @@ local function parseCloud(r)
     end
     return l
 end
+
+local function parseChessApi(r)
+    if not r or r.type == "error" then return end
+    local mv = r.move or r.lan or (r.from and r.to and (r.from .. r.to .. (r.promotion or "")))
+    if type(mv) ~= "string" or #mv < 4 then return end
+    local sc = (type(r.mate) == "number") and ("#" .. r.mate) or string.format("%+.2f", tonumber(r.eval) or 0)
+    return { { mv = mv, sc = sc, src = "chess-api d" .. tostring(r.depth or DEPTH) } }
+end
+
 local function parseSF(r)
     if not (r and r.success) then return end
     local mv = tostring(r.bestmove):match("bestmove%s+(%S+)")
-    if mv then return { { mv = mv, sc = r.mate and ("#" .. r.mate) or string.format("%+.2f", tonumber(r.evaluation) or 0), src = "stockfish d" .. DEPTH } } end
+    if mv then return { { mv = mv, sc = r.mate and ("#" .. r.mate) or string.format("%+.2f", tonumber(r.evaluation) or 0), src = "stockfish d" .. math.min(DEPTH, 11) } } end
 end
+
 local TBW = { loss = "выигрыш", draw = "ничья", win = "проигрыш", ["cursed-win"] = "ничья*", ["blessed-loss"] = "ничья*" }
 local function parseTB(r)
     if not (r and r.moves) then return end
@@ -156,18 +162,19 @@ local function parseTB(r)
     return l
 end
 
--- три запроса одновременно; побеждает первый ответ (приоритет: tablebase > lichess > stockfish)
-local function ask(f, n)
+-- приоритет: tablebase > lichess > chess-api > stockfish.online (только запасной)
+local function ask(f, n, isPrefetch)
     if cache[f] then return cache[f], 0, true end
-    if inflight[f] then -- этот же запрос уже летит (предзагрузка): ждём его, а не шлём второй
+    if inflight[f] then
         local t = os.clock()
-        while inflight[f] and not cache[f] and os.clock() - t < 8 do task.wait(0.02) end
+        while inflight[f] and not cache[f] and os.clock() - t < 6 do task.wait(0.02) end
         if cache[f] then return cache[f], os.clock() - t, true end
     end
     inflight[f] = true
     local t0 = os.clock()
     local out, cloud, tb, left = nil, nil, nil, 0
-    local function go(url, parse, kind)
+
+    local function goGet(url, parse, kind)
         left = left + 1
         task.spawn(function()
             local ok1, r = pcall(function() return HS:JSONDecode(game:HttpGet(url)) end)
@@ -179,16 +186,47 @@ local function ask(f, n)
             left = left - 1
         end)
     end
+
     local enc = HS:UrlEncode(f)
-    go("https://lichess.org/api/cloud-eval?fen=" .. enc .. "&multiPv=2", parseCloud, "c")
+    goGet("https://lichess.org/api/cloud-eval?fen=" .. enc .. "&multiPv=2", parseCloud, "c")
     if n <= 7 then
-        go("https://tablebase.lichess.org/standard?fen=" .. HS:UrlEncode((f:gsub("^(%S+ %S+) %S+ ", "%1 - "))), parseTB, "t")
+        goGet("https://tablebase.lichess.org/standard?fen=" .. HS:UrlEncode((f:gsub("^(%S+ %S+) %S+ ", "%1 - "))), parseTB, "t")
     end
-    go("https://stockfish.online/api/s/v2.php?fen=" .. enc .. "&depth=" .. DEPTH, parseSF, "s")
-    while not out and left > 0 and os.clock() - t0 < 8 do task.wait(0.02) end
-    if out and not cloud and not tb and left > 0 then -- у Lichess два хода: ждём его ещё чуть-чуть
+
+    -- Быстрый движок chess-api.com (POST), а stockfish.online — только если chess-api не ответил
+    left = left + 1
+    task.spawn(function()
+        local l = nil
+        if reqFn then
+            local ok1, resp = pcall(function()
+                return reqFn({
+                    Url = "https://chess-api.com/v1",
+                    Method = "POST",
+                    Headers = { ["Content-Type"] = "application/json" },
+                    Body = HS:JSONEncode({ fen = f, depth = DEPTH, maxThinkingTime = 60 })
+                })
+            end)
+            if ok1 and resp and resp.Body and resp.Body ~= "" then
+                local ok2, data = pcall(function() return HS:JSONDecode(resp.Body) end)
+                if ok2 then l = parseChessApi(data) end
+            end
+        end
+        if (not l or #l == 0) and not out and not isPrefetch then
+            local ok3, r = pcall(function()
+                return HS:JSONDecode(game:HttpGet("https://stockfish.online/api/s/v2.php?fen=" .. enc .. "&depth=" .. math.min(DEPTH, 11)))
+            end)
+            l = ok3 and parseSF(r) or nil
+        end
+        if l and #l > 0 then
+            out = out or l
+        end
+        left = left - 1
+    end)
+
+    while not out and left > 0 and os.clock() - t0 < 6 do task.wait(0.02) end
+    if out and not cloud and not tb and left > 0 then
         local t1 = os.clock()
-        while not (cloud or tb) and left > 0 and os.clock() - t1 < 0.25 do task.wait(0.02) end
+        while not (cloud or tb) and left > 0 and os.clock() - t1 < 0.15 do task.wait(0.02) end
     end
     local res = tb or cloud or out
     if res then
@@ -199,7 +237,7 @@ local function ask(f, n)
     return res or {}, os.clock() - t0, false
 end
 
--- ход на копии доски (рокировка, взятие на проходе, превращение) - для предзагрузки
+-- ход на копии доски для предзагрузки
 local function applyMove(cells, mv)
     local c = table.clone(cells)
     local from, to, promo = mv:sub(1, 2), mv:sub(3, 4), mv:sub(5, 5)
@@ -215,13 +253,15 @@ local function applyMove(cells, mv)
     c[to] = (promo ~= "") and (p:match("%u") and promo:upper() or promo:lower()) or p
     return c
 end
--- пока ты думаешь, заранее считаем позиции после двух лучших ходов: следующий ответ придёт из кэша
+
+-- Предзагружаем только 1 главный ответ — и только пока думает соперник
 local function prefetch(cells, lines, who)
-    for i = 1, math.min(2, #lines) do
-        local c2 = applyMove(cells, lines[i].mv)
-        if c2 then
-            local f2 = fen(c2, opposite(who))
-            if not cache[f2] and not inflight[f2] then task.spawn(function() ask(f2, countPieces(c2)) end) end
+    if not lines[1] then return end
+    local c2 = applyMove(cells, lines[1].mv)
+    if c2 then
+        local f2 = fen(c2, opposite(who))
+        if not cache[f2] and not inflight[f2] then
+            task.spawn(function() ask(f2, countPieces(c2), true) end)
         end
     end
 end
@@ -295,7 +335,7 @@ do
     end)
 end
 
----------------------------------------------------------------- цикл: быстрый опрос, анализ сразу после короткой стабилизации
+---------------------------------------------------------------- цикл: быстрый опрос
 local lastKey, stable, lastProc = "", 0, ""
 local requestId, retryAfter = 0, 0
 task.spawn(function()
@@ -323,7 +363,7 @@ task.spawn(function()
                 local myReq = requestId
                 if not cache[f] then txt.Text = "считаю..." end
                 task.spawn(function()
-                    local lines, ms, cached = ask(f, countPieces(cells))
+                    local lines, ms, cached = ask(f, countPieces(cells), false)
                     if not alive or not ON or myReq ~= requestId then return end
                     if #lines == 0 then
                         txt.Text = "нет ответа; повтор через 1 с"
@@ -331,7 +371,9 @@ task.spawn(function()
                         retryAfter = os.clock() + 1
                     else
                         render(lines, geo, who, ms, cached)
-                        prefetch(cells, lines, who)
+                        if who ~= mine then
+                            prefetch(cells, lines, who)
+                        end
                     end
                 end)
             end
