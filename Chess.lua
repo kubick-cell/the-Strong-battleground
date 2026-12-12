@@ -1,15 +1,15 @@
--- Chess Duels | Delta: быстрая версия (chess-api.com + lichess + tablebase + умный prefetch)
+-- Chess Duels | Delta: чистая быстрая версия (lichess + tablebase + stockfish d10)
 local Players, HS = game:GetService("Players"), game:GetService("HttpService")
 local PG = Players.LocalPlayer:WaitForChild("PlayerGui")
 local env = (getgenv and getgenv()) or _G
-local reqFn = request or http_request or (http and http.request) or (syn and syn.request)
 
 local ok, err = pcall(function()
 if env.__CHESSHINT_STOP then pcall(env.__CHESSHINT_STOP) end
 local alive, ON = true, true
 local FILES = "abcdefgh"
-local DEPTH = 12 -- для chess-api.com 12-13 быстро; для запасного stockfish.online ограничено до 11
+local DEPTH = 10 -- оптимально по скорости (300-600 мс); при желании можно поднять до 11
 local geoC, geoT = nil, 0
+
 -- картинки фигур из дампа: заглавные - белые, строчные - чёрные
 local MAP = {
     ["115225807911302"] = "P", ["89764885361194"] = "N", ["80281927019132"] = "B", ["103391638779841"] = "R",
@@ -123,7 +123,7 @@ local function updateTurn(cells, mine)
     return turn
 end
 
----------------------------------------------------------------- движок: chess-api.com + lichess + tablebase + fallback
+---------------------------------------------------------------- движок: lichess + tablebase + stockfish.online
 local cache, inflight, ncache = {}, {}, 0
 local function countPieces(c) local n = 0; for _ in pairs(c) do n = n + 1 end; return n end
 
@@ -137,18 +137,10 @@ local function parseCloud(r)
     return l
 end
 
-local function parseChessApi(r)
-    if not r or r.type == "error" then return end
-    local mv = r.move or r.lan or (r.from and r.to and (r.from .. r.to .. (r.promotion or "")))
-    if type(mv) ~= "string" or #mv < 4 then return end
-    local sc = (type(r.mate) == "number") and ("#" .. r.mate) or string.format("%+.2f", tonumber(r.eval) or 0)
-    return { { mv = mv, sc = sc, src = "chess-api d" .. tostring(r.depth or DEPTH) } }
-end
-
 local function parseSF(r)
     if not (r and r.success) then return end
     local mv = tostring(r.bestmove):match("bestmove%s+(%S+)")
-    if mv then return { { mv = mv, sc = r.mate and ("#" .. r.mate) or string.format("%+.2f", tonumber(r.evaluation) or 0), src = "stockfish d" .. math.min(DEPTH, 11) } } end
+    if mv then return { { mv = mv, sc = r.mate and ("#" .. r.mate) or string.format("%+.2f", tonumber(r.evaluation) or 0), src = "stockfish d" .. DEPTH } } end
 end
 
 local TBW = { loss = "выигрыш", draw = "ничья", win = "проигрыш", ["cursed-win"] = "ничья*", ["blessed-loss"] = "ничья*" }
@@ -162,19 +154,20 @@ local function parseTB(r)
     return l
 end
 
--- приоритет: tablebase > lichess > chess-api > stockfish.online (только запасной)
+-- приоритет: tablebase > lichess > stockfish (stockfish не дергается в prefetch, чтобы не ловить очередь)
 local function ask(f, n, isPrefetch)
     if cache[f] then return cache[f], 0, true end
     if inflight[f] then
         local t = os.clock()
-        while inflight[f] and not cache[f] and os.clock() - t < 6 do task.wait(0.02) end
+        while inflight[f] and not cache[f] and os.clock() - t < 8 do task.wait(0.02) end
         if cache[f] then return cache[f], os.clock() - t, true end
     end
     inflight[f] = true
     local t0 = os.clock()
     local out, cloud, tb, left = nil, nil, nil, 0
+    local enc = HS:UrlEncode(f)
 
-    local function goGet(url, parse, kind)
+    local function go(url, parse, kind)
         left = left + 1
         task.spawn(function()
             local ok1, r = pcall(function() return HS:JSONDecode(game:HttpGet(url)) end)
@@ -187,49 +180,22 @@ local function ask(f, n, isPrefetch)
         end)
     end
 
-    local enc = HS:UrlEncode(f)
-    goGet("https://lichess.org/api/cloud-eval?fen=" .. enc .. "&multiPv=2", parseCloud, "c")
+    go("https://lichess.org/api/cloud-eval?fen=" .. enc .. "&multiPv=2", parseCloud, "c")
     if n <= 7 then
-        goGet("https://tablebase.lichess.org/standard?fen=" .. HS:UrlEncode((f:gsub("^(%S+ %S+) %S+ ", "%1 - "))), parseTB, "t")
+        go("https://tablebase.lichess.org/standard?fen=" .. HS:UrlEncode((f:gsub("^(%S+ %S+) %S+ ", "%1 - "))), parseTB, "t")
+    end
+    if not isPrefetch then
+        go("https://stockfish.online/api/s/v2.php?fen=" .. enc .. "&depth=" .. DEPTH, parseSF, "s")
     end
 
-    -- Быстрый движок chess-api.com (POST), а stockfish.online — только если chess-api не ответил
-    left = left + 1
-    task.spawn(function()
-        local l = nil
-        if reqFn then
-            local ok1, resp = pcall(function()
-                return reqFn({
-                    Url = "https://chess-api.com/v1",
-                    Method = "POST",
-                    Headers = { ["Content-Type"] = "application/json" },
-                    Body = HS:JSONEncode({ fen = f, depth = DEPTH, maxThinkingTime = 60 })
-                })
-            end)
-            if ok1 and resp and resp.Body and resp.Body ~= "" then
-                local ok2, data = pcall(function() return HS:JSONDecode(resp.Body) end)
-                if ok2 then l = parseChessApi(data) end
-            end
-        end
-        if (not l or #l == 0) and not out and not isPrefetch then
-            local ok3, r = pcall(function()
-                return HS:JSONDecode(game:HttpGet("https://stockfish.online/api/s/v2.php?fen=" .. enc .. "&depth=" .. math.min(DEPTH, 11)))
-            end)
-            l = ok3 and parseSF(r) or nil
-        end
-        if l and #l > 0 then
-            out = out or l
-        end
-        left = left - 1
-    end)
-
-    while not out and left > 0 and os.clock() - t0 < 6 do task.wait(0.02) end
+    while not out and left > 0 and os.clock() - t0 < 8 do task.wait(0.02) end
     if out and not cloud and not tb and left > 0 then
         local t1 = os.clock()
         while not (cloud or tb) and left > 0 and os.clock() - t1 < 0.15 do task.wait(0.02) end
     end
+
     local res = tb or cloud or out
-    if res then
+    if res and #res > 0 then
         if ncache > 300 then cache, ncache = {}, 0 end
         cache[f] = res; ncache = ncache + 1
     end
@@ -254,7 +220,7 @@ local function applyMove(cells, mv)
     return c
 end
 
--- Предзагружаем только 1 главный ответ — и только пока думает соперник
+-- предзагружаем только 1 главный ответ (из lichess/tablebase) пока думает соперник
 local function prefetch(cells, lines, who)
     if not lines[1] then return end
     local c2 = applyMove(cells, lines[1].mv)
