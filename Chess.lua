@@ -483,4 +483,4 @@ local function evalStatic(bd)
         local p = bd[sq]
         if p ~= 0 then
             local pt = math.abs(p)
-            
+                    
