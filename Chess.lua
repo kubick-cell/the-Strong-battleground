@@ -483,4 +483,539 @@ local function evalStatic(bd)
         local p = bd[sq]
         if p ~= 0 then
             local pt = math.abs(p)
-                    
+                                if pt >= 2 and pt <= 5 then nonPawns = nonPawns + 1 end
+        end
+    end
+    local endgame = (nonPawns <= 6)
+    for sq = 1, 64 do
+        local p = bd[sq]
+        if p ~= 0 then
+            local pt = math.abs(p)
+            local s = (p > 0) and 1 or -1
+            local f = (sq - 1) % 8 + 1
+            local r = math.floor((sq - 1) / 8) + 1
+            local rr = (p > 0) and r or (9 - r) -- ранг от своей стороны (1..8)
+            local cf = 3.5 - math.abs(f - 4.5)  -- близость к центру по вертикали (0..3)
+            local cr = 3.5 - math.abs(r - 4.5)  -- близость к центру по горизонтали (0..3)
+            local bonus = 0
+            if pt == 1 then
+                bonus = (rr - 2) * 8 + cf * 5
+                if rr >= 6 then bonus = bonus + (rr - 5) * 20 end
+            elseif pt == 2 then
+                bonus = (cf + cr) * 8 - ((f == 1 or f == 8) and 15 or 0)
+            elseif pt == 3 then
+                bonus = (cf + cr) * 5 + (rr == 1 and -10 or 5)
+            elseif pt == 4 then
+                bonus = (rr == 7 and 22 or 0) + cf * 4
+            elseif pt == 5 then
+                bonus = (cf + cr) * 3
+            elseif pt == 6 then
+                if endgame then
+                    bonus = (cf + cr) * 10
+                else
+                    bonus = (rr == 1 and 18 or -15) + ((f == 7 or f == 2 or f == 3) and 14 or 0) - cf * 6
+                end
+            end
+            score = score + s * (PVAL[pt] + bonus)
+        end
+    end
+    return score
+end
+
+local function qualityTag(lossCp)
+    if lossCp <= 25 then return "отличный"
+    elseif lossCp <= 75 then return "хороший"
+    elseif lossCp <= 165 then return "неточность"
+    else return "слабее" end
+end
+
+local function evalToCp(line)
+    if line.cp then return line.cp end
+    if line.mate then
+        local m = tonumber(line.mate)
+        if m then return (m > 0) and (10000 - m * 10) or (-10000 - m * 10) end
+    end
+    return nil
+end
+
+local function labelLines(lines, who)
+    if #lines == 0 then return lines end
+    local bestCp = evalToCp(lines[1])
+    for i, l in ipairs(lines) do
+        if i == 1 then
+            if not l.tag then l.tag = "лучший" end
+        elseif not l.tag and bestCp then
+            local cp = evalToCp(l)
+            if cp then
+                local loss = (who == "w") and (bestCp - cp) or (cp - bestCp)
+                l.tag = qualityTag(math.max(0, loss))
+            end
+        end
+    end
+    return lines
+end
+
+local function fillAltMoves(lines, cells, who)
+    if not cells or #lines == 0 or #lines >= 3 then return lines end
+    local bd = cellsToBoard(cells)
+    local isWhite = (who == "w")
+    if not findKing(bd, isWhite) then return lines end
+
+    local nodes = 0
+    local function qsearch(whiteTurn, alpha, beta, qd)
+        nodes = nodes + 1
+        local stand = evalStatic(bd)
+        if not whiteTurn then stand = -stand end
+        if stand >= beta then return beta end
+        if stand > alpha then alpha = stand end
+        if qd <= 0 or nodes > 14000 then return alpha end
+
+        local caps = genPseudo(bd, whiteTurn, true, false)
+        table.sort(caps, function(a, b) return a.ord > b.ord end)
+        for i = 1, #caps do
+            local m = caps[i]
+            local moved, cap = doMove(bd, m)
+            local ksq = findKing(bd, whiteTurn)
+            if ksq and not isAttacked(bd, ksq, not whiteTurn) then
+                local sc = -qsearch(not whiteTurn, -beta, -alpha, qd - 1)
+                undoMove(bd, m, moved, cap)
+                if sc >= beta then return beta end
+                if sc > alpha then alpha = sc end
+            else
+                undoMove(bd, m, moved, cap)
+            end
+        end
+        return alpha
+    end
+
+    local function alphabeta(whiteTurn, d, alpha, beta)
+        if d <= 0 or nodes > 14000 then return qsearch(whiteTurn, alpha, beta, 3) end
+        local mvs = genPseudo(bd, whiteTurn, false, false)
+        table.sort(mvs, function(a, b) return a.ord > b.ord end)
+        local legal = 0
+        for i = 1, #mvs do
+            local m = mvs[i]
+            local moved, cap = doMove(bd, m)
+            local ksq = findKing(bd, whiteTurn)
+            if ksq and not isAttacked(bd, ksq, not whiteTurn) then
+                legal = legal + 1
+                local sc = -alphabeta(not whiteTurn, d - 1, -beta, -alpha)
+                undoMove(bd, m, moved, cap)
+                if sc >= beta then return beta end
+                if sc > alpha then alpha = sc end
+            else
+                undoMove(bd, m, moved, cap)
+            end
+        end
+        if legal == 0 then
+            local ksq = findKing(bd, whiteTurn)
+            if ksq and isAttacked(bd, ksq, not whiteTurn) then
+                return -19000 - d
+            end
+            return 0
+        end
+        return alpha
+    end
+
+    local existing = {}
+    for _, l in ipairs(lines) do
+        existing[l.mv:sub(1, 4)] = true
+    end
+
+    local rootMoves = genPseudo(bd, isWhite, false, true)
+    table.sort(rootMoves, function(a, b) return a.ord > b.ord end)
+
+    local sfKey = lines[1].mv:sub(1, 4)
+    local sfLocal = nil
+    local cands = {}
+
+    for i = 1, #rootMoves do
+        local m = rootMoves[i]
+        local moved, cap = doMove(bd, m)
+        local ksq = findKing(bd, isWhite)
+        if ksq and not isAttacked(bd, ksq, not isWhite) then
+            local sc = -alphabeta(not isWhite, 1, -30000, 30000)
+            undoMove(bd, m, moved, cap)
+            local uci = sqToStr(m.from) .. sqToStr(m.to) .. (m.promo and "q" or "")
+            local k4 = uci:sub(1, 4)
+            if k4 == sfKey then
+                sfLocal = sc
+            elseif not existing[k4] then
+                cands[#cands + 1] = { mv = uci, localSc = sc }
+            end
+        else
+            undoMove(bd, m, moved, cap)
+        end
+    end
+
+    table.sort(cands, function(a, b) return a.localSc > b.localSc end)
+    if #cands == 0 then return lines end
+
+    local refLocal = sfLocal or cands[1].localSc
+    local baseCp = lines[1].cp
+    local prevDrop = 0
+    local added = false
+
+    for i = 1, #cands do
+        if #lines >= 3 then break end
+        local c = cands[i]
+        local rawDrop = refLocal - c.localSc
+        local drop = math.max(prevDrop + 15, rawDrop)
+        prevDrop = drop
+        local scStr
+        if baseCp then
+            local estCp = isWhite and (baseCp - drop) or (baseCp + drop)
+            scStr = string.format("~%+.2f", estCp / 100)
+        else
+            local whiteLocal = isWhite and c.localSc or -c.localSc
+            scStr = string.format("~%+.2f", whiteLocal / 100)
+        end
+        lines[#lines + 1] = {
+            mv = c.mv,
+            sc = scStr,
+            tag = qualityTag(drop),
+            src = lines[1].src,
+            isAlt = true
+        }
+        added = true
+    end
+
+    if added and not lines[1].src:find("+alt", 1, true) then
+        lines[1].src = lines[1].src .. "+alt"
+    end
+    return lines
+end
+
+---------------------------------------------------------------- движок: lichess (3 линии) + tablebase (3 линии) + stockfish d10
+local cache, inflight, ncache = {}, {}, 0
+local function countPieces(c) local n = 0; for _ in pairs(c) do n = n + 1 end; return n end
+
+local function parseCloud(r)
+    if not (r and r.pvs) then return end
+    local l = {}
+    for i = 1, math.min(3, #r.pvs) do
+        local pv = r.pvs[i]
+        local mv = tostring(pv.moves):match("^%S+")
+        if mv then
+            l[#l + 1] = {
+                mv = mv,
+                cp = pv.cp,
+                mate = pv.mate,
+                sc = pv.mate and ("#" .. pv.mate) or string.format("%+.2f", (pv.cp or 0) / 100),
+                src = "lichess d" .. tostring(r.depth or "?")
+            }
+        end
+    end
+    return l
+end
+
+local function parseSF(r)
+    if not (r and r.success) then return end
+    local mv = tostring(r.bestmove):match("bestmove%s+(%S+)")
+    if mv then
+        local ev = tonumber(r.evaluation)
+        return { {
+            mv = mv,
+            cp = (not r.mate and ev) and math.floor(ev * 100 + 0.5) or nil,
+            mate = r.mate,
+            sc = r.mate and ("#" .. r.mate) or string.format("%+.2f", ev or 0),
+            src = "stockfish d" .. DEPTH
+        } }
+    end
+end
+
+local TBW = { loss = "выигрыш", draw = "ничья", win = "проигрыш", ["cursed-win"] = "ничья*", ["blessed-loss"] = "ничья*" }
+local function parseTB(r)
+    if not (r and r.moves) then return end
+    local l = {}
+    for i = 1, math.min(3, #r.moves) do
+        local m = r.moves[i]
+        l[#l + 1] = {
+            mv = m.uci,
+            sc = "TB " .. (TBW[m.category] or tostring(m.category)),
+            tag = (i == 1) and "лучший" or (i == 2 and "2-й" or "3-й"),
+            src = "tablebase"
+        }
+    end
+    return l
+end
+
+-- приоритет: tablebase > lichess > stockfish (stockfish не дергается в prefetch, чтобы не ловить очередь)
+local function ask(f, n, isPrefetch, cells, who)
+    if cache[f] then return cache[f], 0, true end
+    if inflight[f] then
+        local t = os.clock()
+        while inflight[f] and not cache[f] and os.clock() - t < 8 do task.wait(0.02) end
+        if cache[f] then return cache[f], os.clock() - t, true end
+    end
+    inflight[f] = true
+    local t0 = os.clock()
+    local out, cloud, tb, left = nil, nil, nil, 0
+    local enc = HS:UrlEncode(f)
+
+    local function go(url, parse, kind)
+        left = left + 1
+        task.spawn(function()
+            local ok1, r = pcall(function() return HS:JSONDecode(game:HttpGet(url)) end)
+            local l = ok1 and parse(r) or nil
+            if l and #l > 0 then
+                if kind == "c" then cloud = l elseif kind == "t" then tb = l end
+                out = out or l
+            end
+            left = left - 1
+        end)
+    end
+
+    go("https://lichess.org/api/cloud-eval?fen=" .. enc .. "&multiPv=3", parseCloud, "c")
+    if n <= 7 then
+        go("https://tablebase.lichess.org/standard?fen=" .. HS:UrlEncode((f:gsub("^(%S+ %S+) %S+ ", "%1 - "))), parseTB, "t")
+    end
+    if not isPrefetch then
+        go("https://stockfish.online/api/s/v2.php?fen=" .. enc .. "&depth=" .. DEPTH, parseSF, "s")
+    end
+
+    while not out and left > 0 and os.clock() - t0 < 8 do task.wait(0.02) end
+    if out and not cloud and not tb and left > 0 then
+        local t1 = os.clock()
+        while not (cloud or tb) and left > 0 and os.clock() - t1 < 0.15 do task.wait(0.02) end
+    end
+
+    local res = tb or cloud or out
+    if res and #res > 0 then
+        labelLines(res, who or "w")
+        if #res < 3 and cells and who and res[1].src ~= "tablebase" then
+            pcall(fillAltMoves, res, cells, who)
+        end
+        if ncache > 300 then cache, ncache = {}, 0 end
+        cache[f] = res; ncache = ncache + 1
+    end
+    inflight[f] = nil
+    return res or {}, os.clock() - t0, false
+end
+
+-- ход на копии доски для предзагрузки
+local function applyMove(cells, mv)
+    local c = table.clone(cells)
+    local from, to, promo = mv:sub(1, 2), mv:sub(3, 4), mv:sub(5, 5)
+    local p = c[from]
+    if not p then return nil end
+    c[from] = nil
+    if (p == "K" or p == "k") and math.abs(FILES:find(from:sub(1, 1)) - FILES:find(to:sub(1, 1))) == 2 then
+        local r = from:sub(2, 2)
+        if to:sub(1, 1) == "g" then c["f" .. r] = c["h" .. r]; c["h" .. r] = nil
+        else c["d" .. r] = c["a" .. r]; c["a" .. r] = nil end
+    end
+    if (p == "P" or p == "p") and from:sub(1, 1) ~= to:sub(1, 1) and not cells[to] then c[to:sub(1, 1) .. from:sub(2, 2)] = nil end
+    c[to] = (promo ~= "") and (p:match("%u") and promo:upper() or promo:lower()) or p
+    return c
+end
+
+local function prefetch(cells, lines, who)
+    if not lines[1] then return end
+    local c2 = applyMove(cells, lines[1].mv)
+    if c2 then
+        local nxt = opposite(who)
+        local f2 = fen(c2, nxt)
+        if not cache[f2] and not inflight[f2] then
+            task.spawn(function() ask(f2, countPieces(c2), true, c2, nxt) end)
+        end
+    end
+end
+
+---------------------------------------------------------------- окно и подсветка
+local function mk(c, p, par)
+    local o = Instance.new(c)
+    for k, v in pairs(p) do o[k] = v end
+    o.Parent = par
+    return o
+end
+local g = mk("ScreenGui", { Name = "ChessHint", ResetOnSpawn = false, DisplayOrder = 999 }, PG)
+local ov = mk("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Active = false }, g)
+local win = mk("Frame", { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 4), Size = UDim2.fromOffset(286, 0),
+    AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = Color3.fromRGB(28, 30, 38), BackgroundTransparency = 0.1 }, g)
+mk("UICorner", { CornerRadius = UDim.new(0, 8) }, win)
+mk("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, win)
+mk("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6), PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4) }, win)
+
+local btnRow = mk("Frame", { Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, LayoutOrder = 1 }, win)
+local tg = mk("TextButton", { Size = UDim2.new(0.57, -2, 1, 0), Position = UDim2.new(0, 0, 0, 0),
+    BackgroundColor3 = Color3.fromRGB(40, 120, 70), TextColor3 = Color3.new(1, 1, 1),
+    Font = Enum.Font.GothamBold, TextSize = 12, Text = "Подсказки: ВКЛ" }, btnRow)
+mk("UICorner", { CornerRadius = UDim.new(0, 6) }, tg)
+
+local pgnBtn = mk("TextButton", { Size = UDim2.new(0.43, -2, 1, 0), Position = UDim2.new(0.57, 2, 0, 0),
+    BackgroundColor3 = Color3.fromRGB(55, 95, 165), TextColor3 = Color3.new(1, 1, 1),
+    Font = Enum.Font.GothamBold, TextSize = 12, Text = "Копир. PGN" }, btnRow)
+mk("UICorner", { CornerRadius = UDim.new(0, 6) }, pgnBtn)
+
+local txt = mk("TextLabel", { Size = UDim2.new(1, 0, 0, 88), BackgroundTransparency = 1, TextColor3 = Color3.fromRGB(230, 235, 245),
+    Font = Enum.Font.GothamBold, TextSize = 12, RichText = true, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Top, LayoutOrder = 2, Text = "жду доску..." }, win)
+
+local function clearOv() for _, c in ipairs(ov:GetChildren()) do c:Destroy() end end
+tg.MouseButton1Click:Connect(function()
+    ON = not ON
+    tg.Text = "Подсказки: " .. (ON and "ВКЛ" or "ВЫКЛ")
+    tg.BackgroundColor3 = ON and Color3.fromRGB(40, 120, 70) or Color3.fromRGB(120, 50, 50)
+    if not ON then clearOv(); txt.Text = "выкл" end
+end)
+
+local pgnResetId = 0
+pgnBtn.MouseButton1Click:Connect(function()
+    pgnResetId = pgnResetId + 1
+    local myId = pgnResetId
+    local pgn, info = buildPGN()
+    if not pgn then
+        pgnBtn.Text = info or "Нет ходов"
+        pgnBtn.BackgroundColor3 = Color3.fromRGB(140, 60, 60)
+    elseif clipFn then
+        local okClip = pcall(clipFn, pgn)
+        if okClip then
+            pgnBtn.Text = "PGN ✓ (" .. tostring(info) .. ")"
+            pgnBtn.BackgroundColor3 = Color3.fromRGB(40, 120, 70)
+        else
+            pgnBtn.Text = "Ошибка буф."
+            pgnBtn.BackgroundColor3 = Color3.fromRGB(140, 60, 60)
+        end
+    else
+        print(pgn)
+        pgnBtn.Text = "В консоль"
+        pgnBtn.BackgroundColor3 = Color3.fromRGB(140, 110, 40)
+    end
+    task.delay(2, function()
+        if alive and myId == pgnResetId and pgnBtn and pgnBtn.Parent then
+            pgnBtn.Text = "Копир. PGN"
+            pgnBtn.BackgroundColor3 = Color3.fromRGB(55, 95, 165)
+        end
+    end)
+end)
+
+local BADGE_POS = {
+    UDim2.new(0, 2, 0, 2),          -- 1: левый верх
+    UDim2.new(1, -15, 0, 2),        -- 2: правый верх
+    UDim2.new(1, -15, 1, -15),      -- 3: правый низ
+}
+
+local function box(name, geo, col, tr, stroke, badgeIdx)
+    local x, y = geo.fx[name:sub(1, 1)], geo.ry[name:sub(2, 2)]
+    if not (x and y) then return end
+    local f = mk("Frame", { Position = UDim2.fromOffset(x - ov.AbsolutePosition.X, y - ov.AbsolutePosition.Y), Size = UDim2.fromOffset(geo.size, geo.size),
+        BackgroundColor3 = col, BackgroundTransparency = tr, BorderSizePixel = 0, Active = false }, ov)
+    if stroke then mk("UIStroke", { Color = col, Thickness = 3 }, f) end
+    if badgeIdx then
+        local b = mk("TextLabel", {
+            Size = UDim2.fromOffset(13, 13),
+            Position = BADGE_POS[badgeIdx] or BADGE_POS[1],
+            BackgroundColor3 = col,
+            TextColor3 = Color3.fromRGB(15, 18, 22),
+            Font = Enum.Font.GothamBlack,
+            TextSize = 10,
+            Text = tostring(badgeIdx),
+            Active = false
+        }, f)
+        mk("UICorner", { CornerRadius = UDim.new(0, 3) }, b)
+    end
+end
+
+local function render(lines, geo, who, ms, cached)
+    clearOv()
+    local head = "Ход: " .. (who == "w" and "белые" or "чёрные") .. "  (оценка за белых)"
+    if #lines == 0 then txt.Text = head .. "\nнет ответа от движка"; return end
+
+    -- рисуем с 3-го к 1-му, чтобы зелёный (лучший) всегда был сверху
+    for i = #lines, 1, -1 do
+        local l = lines[i]
+        local col = MOVE_COLORS[i] or MOVE_COLORS[3]
+        box(l.mv:sub(1, 2), geo, col, 0.74, true, nil)
+        box(l.mv:sub(3, 4), geo, col, 0.48, false, i)
+    end
+
+    local out = { head }
+    for i, l in ipairs(lines) do
+        local hex = MOVE_HEX[i] or MOVE_HEX[3]
+        local tagPart = l.tag and (" · " .. l.tag) or ""
+        out[#out + 1] = string.format('<font color="%s">%d) %s → %s  %s%s</font>', hex, i, l.mv:sub(1, 2), l.mv:sub(3, 4), l.sc, tagPart)
+    end
+    out[#out + 1] = lines[1].src .. (cached and " · кэш" or string.format(" · %d мс", (ms or 0) * 1000))
+    txt.Text = table.concat(out, "\n")
+end
+
+-- перетаскивание панели
+do
+    local d, sp, si
+    txt.Active = true
+    txt.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+            d = true; sp = win.Position; si = i.Position
+            i.Changed:Connect(function() if i.UserInputState == Enum.UserInputState.End then d = false end end)
+        end
+    end)
+    txt.InputChanged:Connect(function(i)
+        if d and (i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseMovement) then
+            local v = i.Position - si
+            win.Position = UDim2.new(sp.X.Scale, sp.X.Offset + v.X, sp.Y.Scale, sp.Y.Offset + v.Y)
+        end
+    end)
+end
+
+---------------------------------------------------------------- цикл: быстрый опрос
+local lastKey, stable, lastProc = "", 0, ""
+local requestId, retryAfter = 0, 0
+task.spawn(function()
+    while alive do
+        task.wait(0.10)
+        local ok3, e3 = pcall(function()
+            if not ON then return end
+            local cells, mine, geo = snapshot()
+            if not cells then
+                if mine ~= "фигуры двигаются..." then clearOv(); txt.Text = tostring(mine) end
+                return
+            end
+            local key = boardKey(cells)
+            if key == lastKey then
+                stable = stable + 1
+            else
+                lastKey, stable = key, 0
+                requestId = requestId + 1
+            end
+            if stable >= 1 and key ~= lastProc and os.clock() >= retryAfter then
+                lastProc = key
+                local who = updateTurn(cells, mine)
+                local f = fen(cells, who)
+                requestId = requestId + 1
+                local myReq = requestId
+                if not cache[f] then txt.Text = "считаю..." end
+                task.spawn(function()
+                    local lines, ms, cached = ask(f, countPieces(cells), false, cells, who)
+                    if not alive or not ON or myReq ~= requestId then return end
+                    if #lines == 0 then
+                        txt.Text = "нет ответа; повтор через 1 с"
+                        lastProc = ""
+                        retryAfter = os.clock() + 1
+                    else
+                        render(lines, geo, who, ms, cached)
+                        if who ~= mine then
+                            prefetch(cells, lines, who)
+                        end
+                          end
+                end)
+            end
+        end)
+        if not ok3 then txt.Text = "ошибка чтения доски: " .. tostring(e3):sub(1, 90) end
+    end
+end)
+
+env.__CHESSHINT_STOP = function()
+    alive = false
+    pcall(function() g:Destroy() end)
+end
+end)
+
+if not ok then
+    local g = Instance.new("ScreenGui"); g.Parent = PG
+    local t = Instance.new("TextLabel")
+    t.Size = UDim2.new(1, 0, 0, 70); t.BackgroundColor3 = Color3.fromRGB(120, 30, 30); t.TextColor3 = Color3.new(1, 1, 1)
+    t.TextWrapped = true; t.TextSize = 14; t.Text = "chess_hint ошибка: " .. tostring(err); t.Parent = g
+    task.delay(40, function() g:Destroy() end)
+end
+
