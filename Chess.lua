@@ -1,4 +1,4 @@
--- Chess Duels | Delta: 3 хода (зелёный / жёлтый / фиолетовый) + Lichess/TB/Stockfish d10 + экспорт PGN
+-- Chess Duels | Delta: 3 хода + Lichess/TB/Stockfish d10 + экспорт PGN + вечный кэш
 local Players, HS = game:GetService("Players"), game:GetService("HttpService")
 local PG = Players.LocalPlayer:WaitForChild("PlayerGui")
 local env = (getgenv and getgenv()) or _G
@@ -8,10 +8,9 @@ local ok, err = pcall(function()
 if env.__CHESSHINT_STOP then pcall(env.__CHESSHINT_STOP) end
 local alive, ON = true, true
 local FILES = "abcdefgh"
-local DEPTH = 10 -- глубину не трогаем
+local DEPTH = 10
 local geoC, geoT = nil, 0
 
--- картинки фигур из дампа: заглавные - белые, строчные - чёрные
 local MAP = {
     ["115225807911302"] = "P", ["89764885361194"] = "N", ["80281927019132"] = "B", ["103391638779841"] = "R",
     ["118620401880741"] = "Q", ["115164967554779"] = "K",
@@ -20,8 +19,8 @@ local MAP = {
 
 local MOVE_COLORS = {
     Color3.fromRGB(60, 200, 90),   -- 1: зелёный (лучший)
-    Color3.fromRGB(240, 200, 60),  -- 2: жёлтый (хуже лучшего)
-    Color3.fromRGB(175, 95, 245),  -- 3: фиолетовый (ещё вариант / неточность)
+    Color3.fromRGB(240, 200, 60),  -- 2: жёлтый
+    Color3.fromRGB(175, 95, 245),  -- 3: фиолетовый
 }
 local MOVE_HEX = { "#5CE07A", "#F5D042", "#C585FF" }
 
@@ -270,7 +269,7 @@ local function buildPGN()
     return table.concat(headers, "\n") .. "\n\n" .. table.concat(body, " ") .. " " .. result, #moves
 end
 
----------------------------------------------------------------- локальный подбор 2-го и 3-го ходов (для stockfish.online)
+---------------------------------------------------------------- локальный подбор 2-го и 3-го ходов
 local P2N = { P = 1, N = 2, B = 3, R = 4, Q = 5, K = 6, p = -1, n = -2, b = -3, r = -4, q = -5, k = -6 }
 local PVAL = { 100, 320, 330, 500, 900, 20000 }
 local KNIGHT_D = { {1,2},{2,1},{-1,2},{-2,1},{1,-2},{2,-1},{-1,-2},{-2,-1} }
@@ -290,9 +289,7 @@ local function cellsToBoard(cells)
         local f = FILES:find(sqName:sub(1, 1), 1, true)
         local r = tonumber(sqName:sub(2, 2))
         local code = P2N[ch]
-        if f and r and code then
-            bd[(r - 1) * 8 + f] = code
-        end
+        if f and r and code then bd[(r - 1) * 8 + f] = code end
     end
     return bd
 end
@@ -373,9 +370,7 @@ local function genPseudo(bd, isWhite, capOnly, allowCastle)
                         moves[#moves + 1] = { from = sq, to = tsq, promo = (nr == promoRank) and (5 * s) or nil, ord = (nr == promoRank) and 850 or 0 }
                         if not capOnly and r == (isWhite and 2 or 7) then
                             local tsq2 = (r + 2 * dir - 1) * 8 + f
-                            if bd[tsq2] == 0 then
-                                moves[#moves + 1] = { from = sq, to = tsq2, ord = 5 }
-                            end
+                            if bd[tsq2] == 0 then moves[#moves + 1] = { from = sq, to = tsq2, ord = 5 } end
                         end
                     end
                     for _, df in ipairs({ -1, 1 }) do
@@ -475,15 +470,14 @@ local function undoMove(bd, m, moved, cap)
     elseif m.castle == 2 then bd[1] = bd[4]; bd[4] = 0
     elseif m.castle == 3 then bd[64] = bd[62]; bd[62] = 0
     elseif m.castle == 4 then bd[57] = bd[60]; bd[60] = 0 end
-end
-
-local function evalStatic(bd)
+        end
+        local function evalStatic(bd)
     local score, nonPawns = 0, 0
     for sq = 1, 64 do
         local p = bd[sq]
         if p ~= 0 then
             local pt = math.abs(p)
-                                if pt >= 2 and pt <= 5 then nonPawns = nonPawns + 1 end
+            if pt >= 2 and pt <= 5 then nonPawns = nonPawns + 1 end
         end
     end
     local endgame = (nonPawns <= 6)
@@ -494,9 +488,9 @@ local function evalStatic(bd)
             local s = (p > 0) and 1 or -1
             local f = (sq - 1) % 8 + 1
             local r = math.floor((sq - 1) / 8) + 1
-            local rr = (p > 0) and r or (9 - r) -- ранг от своей стороны (1..8)
-            local cf = 3.5 - math.abs(f - 4.5)  -- близость к центру по вертикали (0..3)
-            local cr = 3.5 - math.abs(r - 4.5)  -- близость к центру по горизонтали (0..3)
+            local rr = (p > 0) and r or (9 - r)
+            local cf = 3.5 - math.abs(f - 4.5)
+            local cr = 3.5 - math.abs(r - 4.5)
             local bonus = 0
             if pt == 1 then
                 bonus = (rr - 2) * 8 + cf * 5
@@ -609,26 +603,19 @@ local function fillAltMoves(lines, cells, who)
         end
         if legal == 0 then
             local ksq = findKing(bd, whiteTurn)
-            if ksq and isAttacked(bd, ksq, not whiteTurn) then
-                return -19000 - d
-            end
+            if ksq and isAttacked(bd, ksq, not whiteTurn) then return -19000 - d end
             return 0
         end
         return alpha
     end
 
     local existing = {}
-    for _, l in ipairs(lines) do
-        existing[l.mv:sub(1, 4)] = true
-    end
+    for _, l in ipairs(lines) do existing[l.mv:sub(1, 4)] = true end
 
     local rootMoves = genPseudo(bd, isWhite, false, true)
     table.sort(rootMoves, function(a, b) return a.ord > b.ord end)
 
-    local sfKey = lines[1].mv:sub(1, 4)
-    local sfLocal = nil
-    local cands = {}
-
+    local sfKey, sfLocal, cands = lines[1].mv:sub(1, 4), nil, {}
     for i = 1, #rootMoves do
         local m = rootMoves[i]
         local moved, cap = doMove(bd, m)
@@ -652,15 +639,12 @@ local function fillAltMoves(lines, cells, who)
     if #cands == 0 then return lines end
 
     local refLocal = sfLocal or cands[1].localSc
-    local baseCp = lines[1].cp
-    local prevDrop = 0
-    local added = false
+    local baseCp, prevDrop, added = lines[1].cp, 0, false
 
     for i = 1, #cands do
         if #lines >= 3 then break end
         local c = cands[i]
-        local rawDrop = refLocal - c.localSc
-        local drop = math.max(prevDrop + 15, rawDrop)
+        local drop = math.max(prevDrop + 15, refLocal - c.localSc)
         prevDrop = drop
         local scStr
         if baseCp then
@@ -670,13 +654,7 @@ local function fillAltMoves(lines, cells, who)
             local whiteLocal = isWhite and c.localSc or -c.localSc
             scStr = string.format("~%+.2f", whiteLocal / 100)
         end
-        lines[#lines + 1] = {
-            mv = c.mv,
-            sc = scStr,
-            tag = qualityTag(drop),
-            src = lines[1].src,
-            isAlt = true
-        }
+        lines[#lines + 1] = { mv = c.mv, sc = scStr, tag = qualityTag(drop), src = lines[1].src, isAlt = true }
         added = true
     end
 
@@ -686,8 +664,97 @@ local function fillAltMoves(lines, cells, who)
     return lines
 end
 
----------------------------------------------------------------- движок: lichess (3 линии) + tablebase (3 линии) + stockfish d10
-local cache, inflight, ncache = {}, {}, 0
+---------------------------------------------------------------- вечный кэш на диске (LRU) + движок
+local CACHE_FILE, MAX_CACHE, CACHE_CUT = "chess_hint_cache.json", 10000, 1000
+local isfileFn, readfileFn, writefileFn = isfile, readfile, writefile
+local cache, cacheUse, inflight = {}, {}, {}
+local cacheCount, cacheTick = 0, 0
+local dirty, saveScheduled = false, false
+
+if isfileFn and readfileFn then
+    local okEx, exists = pcall(isfileFn, CACHE_FILE)
+    if okEx and exists then
+        local okR, raw = pcall(readfileFn, CACHE_FILE)
+        if okR and type(raw) == "string" and raw ~= "" then
+            local okD, dec = pcall(function() return HS:JSONDecode(raw) end)
+            if okD and type(dec) == "table" and type(dec.d) == "table" then
+                cache = dec.d
+                if type(dec.u) == "table" then
+                    cacheUse = dec.u
+                    cacheTick = tonumber(dec.s) or 0
+                elseif type(dec.o) == "table" then
+                    -- авто-миграция со старого FIFO-кэша
+                    for i, k in ipairs(dec.o) do
+                        if cache[k] then cacheUse[k] = i end
+                    end
+                    cacheTick = #dec.o
+                end
+                for k in pairs(cache) do
+                    cacheCount = cacheCount + 1
+                    local u = cacheUse[k]
+                    if not u then
+                        cacheTick = cacheTick + 1
+                        cacheUse[k] = cacheTick
+                    elseif u > cacheTick then
+                        cacheTick = u
+                    end
+                end
+                for k in pairs(cacheUse) do
+                    if not cache[k] then cacheUse[k] = nil end
+                end
+            end
+        end
+    end
+end
+
+local function flushCache()
+    saveScheduled = false
+    if not dirty or not writefileFn then return end
+    dirty = false
+    pcall(function()
+        writefileFn(CACHE_FILE, HS:JSONEncode({ s = cacheTick, u = cacheUse, d = cache }))
+    end)
+end
+
+local function touchCache(f)
+    cacheTick = cacheTick + 1
+    cacheUse[f] = cacheTick
+    dirty = true
+end
+
+local function putCache(f, res)
+    local isNew = (cache[f] == nil)
+    cache[f] = res
+    cacheTick = cacheTick + 1
+    cacheUse[f] = cacheTick
+    if isNew then
+        cacheCount = cacheCount + 1
+        if cacheCount > MAX_CACHE then
+            local keys = table.create(cacheCount)
+            for k in pairs(cache) do keys[#keys + 1] = k end
+            table.sort(keys, function(a, b)
+                return (cacheUse[a] or 0) < (cacheUse[b] or 0)
+            end)
+            local cut = math.min(CACHE_CUT, #keys)
+            for i = 1, cut do
+                local oldK = keys[i]
+                cache[oldK] = nil
+                cacheUse[oldK] = nil
+            end
+            cacheCount = cacheCount - cut
+        end
+    end
+    dirty = true
+    if writefileFn and not saveScheduled then
+        saveScheduled = true
+        task.delay(3, function()
+            if saveScheduled then flushCache() end
+        end)
+    end
+        end
+
+        
+
 local function countPieces(c) local n = 0; for _ in pairs(c) do n = n + 1 end; return n end
 
 local function parseCloud(r)
@@ -698,9 +765,7 @@ local function parseCloud(r)
         local mv = tostring(pv.moves):match("^%S+")
         if mv then
             l[#l + 1] = {
-                mv = mv,
-                cp = pv.cp,
-                mate = pv.mate,
+                mv = mv, cp = pv.cp, mate = pv.mate,
                 sc = pv.mate and ("#" .. pv.mate) or string.format("%+.2f", (pv.cp or 0) / 100),
                 src = "lichess d" .. tostring(r.depth or "?")
             }
@@ -740,14 +805,14 @@ local function parseTB(r)
     return l
 end
 
--- приоритет: tablebase > lichess > stockfish (stockfish не дергается в prefetch, чтобы не ловить очередь)
 local function ask(f, n, isPrefetch, cells, who)
-    if cache[f] then return cache[f], 0, true end
+    if cache[f] then touchCache(f); return cache[f], 0, true end
     if inflight[f] then
         local t = os.clock()
         while inflight[f] and not cache[f] and os.clock() - t < 8 do task.wait(0.02) end
-        if cache[f] then return cache[f], os.clock() - t, true end
-    end
+        if cache[f] then touchCache(f); return cache[f], os.clock() - t, true end
+            end
+            
     inflight[f] = true
     local t0 = os.clock()
     local out, cloud, tb, left = nil, nil, nil, 0
@@ -786,14 +851,12 @@ local function ask(f, n, isPrefetch, cells, who)
         if #res < 3 and cells and who and res[1].src ~= "tablebase" then
             pcall(fillAltMoves, res, cells, who)
         end
-        if ncache > 300 then cache, ncache = {}, 0 end
-        cache[f] = res; ncache = ncache + 1
+        putCache(f, res)
     end
     inflight[f] = nil
     return res or {}, os.clock() - t0, false
 end
 
--- ход на копии доски для предзагрузки
 local function applyMove(cells, mv)
     local c = table.clone(cells)
     local from, to, promo = mv:sub(1, 2), mv:sub(3, 4), mv:sub(5, 5)
@@ -891,9 +954,9 @@ pgnBtn.MouseButton1Click:Connect(function()
 end)
 
 local BADGE_POS = {
-    UDim2.new(0, 2, 0, 2),          -- 1: левый верх
-    UDim2.new(1, -15, 0, 2),        -- 2: правый верх
-    UDim2.new(1, -15, 1, -15),      -- 3: правый низ
+    UDim2.new(0, 2, 0, 2),
+    UDim2.new(1, -15, 0, 2),
+    UDim2.new(1, -15, 1, -15),
 }
 
 local function box(name, geo, col, tr, stroke, badgeIdx)
@@ -904,14 +967,9 @@ local function box(name, geo, col, tr, stroke, badgeIdx)
     if stroke then mk("UIStroke", { Color = col, Thickness = 3 }, f) end
     if badgeIdx then
         local b = mk("TextLabel", {
-            Size = UDim2.fromOffset(13, 13),
-            Position = BADGE_POS[badgeIdx] or BADGE_POS[1],
-            BackgroundColor3 = col,
-            TextColor3 = Color3.fromRGB(15, 18, 22),
-            Font = Enum.Font.GothamBlack,
-            TextSize = 10,
-            Text = tostring(badgeIdx),
-            Active = false
+            Size = UDim2.fromOffset(13, 13), Position = BADGE_POS[badgeIdx] or BADGE_POS[1],
+            BackgroundColor3 = col, TextColor3 = Color3.fromRGB(15, 18, 22),
+            Font = Enum.Font.GothamBlack, TextSize = 10, Text = tostring(badgeIdx), Active = false
         }, f)
         mk("UICorner", { CornerRadius = UDim.new(0, 3) }, b)
     end
@@ -922,7 +980,6 @@ local function render(lines, geo, who, ms, cached)
     local head = "Ход: " .. (who == "w" and "белые" or "чёрные") .. "  (оценка за белых)"
     if #lines == 0 then txt.Text = head .. "\nнет ответа от движка"; return end
 
-    -- рисуем с 3-го к 1-му, чтобы зелёный (лучший) всегда был сверху
     for i = #lines, 1, -1 do
         local l = lines[i]
         local col = MOVE_COLORS[i] or MOVE_COLORS[3]
@@ -972,7 +1029,7 @@ task.spawn(function()
                 return
             end
             local key = boardKey(cells)
-            if key == lastKey then
+                   if key == lastKey then
                 stable = stable + 1
             else
                 lastKey, stable = key, 0
@@ -997,7 +1054,7 @@ task.spawn(function()
                         if who ~= mine then
                             prefetch(cells, lines, who)
                         end
-                          end
+                    end
                 end)
             end
         end)
@@ -1007,6 +1064,7 @@ end)
 
 env.__CHESSHINT_STOP = function()
     alive = false
+    flushCache()
     pcall(function() g:Destroy() end)
 end
 end)
@@ -1018,4 +1076,3 @@ if not ok then
     t.TextWrapped = true; t.TextSize = 14; t.Text = "chess_hint ошибка: " .. tostring(err); t.Parent = g
     task.delay(40, function() g:Destroy() end)
 end
-
