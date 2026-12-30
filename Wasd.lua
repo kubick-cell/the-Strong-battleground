@@ -19,7 +19,10 @@ local DEFAULTS = {
     showSL = true,
     hideFab = true,
     trans = 0.25,
-    menuX = 0.50, menuY = 0.30,
+    wasdSz = 50,
+    jmpSz = 62,
+    slSz = 54,
+    menuX = 0.50, menuY = 0.35,
     fabX = 0.06, fabY = 0.14,
     wX = 0.15, wY = 0.62,
     aX = 0.08, aY = 0.74,
@@ -128,6 +131,7 @@ bind(RunService.RenderStepped, function()
         end
     end
 end)
+
 local gui = Instance.new("ScreenGui")
 gui.Name = "WasdCtrlGui"
 gui.ResetOnSpawn = false
@@ -196,7 +200,6 @@ local function makeDrag(hit, target, kx, ky, onTap, onlyMoveMode)
         end
     end)
 end
-
 -- Официальный ПК-прицел Shift-Lock из клиента Roblox
 local cross = mk("ImageLabel", {
     AnchorPoint = Vector2.new(0.5, 0.5),
@@ -208,14 +211,14 @@ local cross = mk("ImageLabel", {
     Visible = false,
 }, gui)
 
--- Кнопки управления (все независимые, двигаются по отдельности)
 local ctrlBtns, ctrlStrokes = {}, {}
 
-local function makeCtrlBtn(txt, kx, ky, size)
+local function makeCtrlBtn(txt, kx, ky, szKey)
+    local sz = CFG[szKey]
     local b = mk("TextButton", {
         AnchorPoint = Vector2.new(0.5, 0.5),
         Position = UDim2.fromScale(CFG[kx], CFG[ky]),
-        Size = size,
+        Size = UDim2.fromOffset(sz, sz),
         BackgroundColor3 = BG,
         TextColor3 = TXT,
         Font = Enum.Font.GothamBold,
@@ -231,12 +234,12 @@ local function makeCtrlBtn(txt, kx, ky, size)
     return b
 end
 
-local bW = makeCtrlBtn("W", "wX", "wY", UDim2.fromOffset(50, 50))
-local bA = makeCtrlBtn("A", "aX", "aY", UDim2.fromOffset(50, 50))
-local bS = makeCtrlBtn("S", "sX", "sY", UDim2.fromOffset(50, 50))
-local bD = makeCtrlBtn("D", "dX", "dY", UDim2.fromOffset(50, 50))
-local jmpBtn = makeCtrlBtn("JMP", "jmpX", "jmpY", UDim2.fromOffset(62, 62))
-local slBtn = makeCtrlBtn("SL", "slX", "slY", UDim2.fromOffset(54, 54))
+local bW = makeCtrlBtn("W", "wX", "wY", "wasdSz")
+local bA = makeCtrlBtn("A", "aX", "aY", "wasdSz")
+local bS = makeCtrlBtn("S", "sX", "sY", "wasdSz")
+local bD = makeCtrlBtn("D", "dX", "dY", "wasdSz")
+local jmpBtn = makeCtrlBtn("JMP", "jmpX", "jmpY", "jmpSz")
+local slBtn = makeCtrlBtn("SL", "slX", "slY", "slSz")
 local wasdBtns = { bW, bA, bS, bD }
 
 local function bindHold(btn, key)
@@ -272,17 +275,17 @@ end)
 local root = mk("Frame", {
     AnchorPoint = Vector2.new(0.5, 0.5),
     Position = UDim2.fromScale(CFG.menuX, CFG.menuY),
-    Size = UDim2.fromOffset(230, 0),
+    Size = UDim2.fromOffset(236, 0),
     AutomaticSize = Enum.AutomaticSize.Y,
     BackgroundColor3 = BG,
     BorderSizePixel = 0,
     Visible = true,
 }, gui)
 round(root, 8)
-mk("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 4) }, root)
+mk("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 3) }, root)
 
 local title = mk("TextLabel", {
-    Size = UDim2.new(1, 0, 0, 28),
+    Size = UDim2.new(1, 0, 0, 26),
     BackgroundColor3 = BLUE,
     Active = true,
     Text = "  Управление (тяни)",
@@ -297,7 +300,7 @@ makeDrag(title, root, "menuX", "menuY", nil, false)
 
 local function tbtn(txt, x)
     return mk("TextButton", {
-        Size = UDim2.fromOffset(26, 28),
+        Size = UDim2.fromOffset(26, 26),
         Position = UDim2.new(1, x, 0, 0),
         BackgroundTransparency = 1,
         Text = txt,
@@ -315,10 +318,10 @@ local body = mk("Frame", {
     BackgroundTransparency = 1,
     LayoutOrder = 1,
 }, root)
-mk("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 4) }, body)
+mk("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 3) }, body)
 mk("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6) }, body)
 
--- Кнопка сворачивания (невидима в свёрнутом виде, если включено)
+-- Кнопка сворачивания
 local fab = mk("TextButton", {
     AnchorPoint = Vector2.new(0.5, 0.5),
     Position = UDim2.fromScale(CFG.fabX, CFG.fabY),
@@ -359,7 +362,7 @@ local function nextO() order = order + 1; return order end
 
 local function addBtn(parent, txtFn, fn, colFn)
     local b = mk("TextButton", {
-        Size = UDim2.new(1, 0, 0, 26),
+        Size = UDim2.new(1, 0, 0, 24),
         BackgroundColor3 = BTN,
         TextColor3 = TXT,
         Font = Enum.Font.GothamBold,
@@ -386,27 +389,27 @@ addBtn(body,
     end,
     function() return CFG.noAutoJump and GREEN or RED end)
 
-local row = mk("Frame", { Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, LayoutOrder = nextO() }, body)
+local row = mk("Frame", { Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, LayoutOrder = nextO() }, body)
 mk("UIGridLayout", { CellSize = UDim2.new(1 / 3, -3, 1, 0), CellPadding = UDim2.fromOffset(4, 0) }, row)
 addBtn(row, function() return "WASD" end, function() CFG.showWASD = not CFG.showWASD; saveCfg(); applyVisuals() end, function() return CFG.showWASD and GREEN or RED end)
 addBtn(row, function() return "Прыжок" end, function() CFG.showJump = not CFG.showJump; saveCfg(); applyVisuals() end, function() return CFG.showJump and GREEN or RED end)
 addBtn(row, function() return "ShiftLock" end, function() CFG.showSL = not CFG.showSL; if not CFG.showSL then setShiftLock(false) end; saveCfg(); applyVisuals() end, function() return CFG.showSL and GREEN or RED end)
 
 -- Ползунок прозрачности (0%–100%)
-local slRow = mk("Frame", { Size = UDim2.new(1, 0, 0, 38), BackgroundTransparency = 1, LayoutOrder = nextO() }, body)
+local slRow = mk("Frame", { Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1, LayoutOrder = nextO() }, body)
 local slLbl = mk("TextLabel", {
-    Size = UDim2.new(1, 0, 0, 18),
+    Size = UDim2.new(1, 0, 0, 16),
     BackgroundTransparency = 1,
     TextColor3 = TXT,
     Font = Enum.Font.Gotham,
     TextSize = 12,
     TextXAlignment = Enum.TextXAlignment.Left,
 }, slRow)
-local track = mk("Frame", { Position = UDim2.new(0, 6, 0, 24), Size = UDim2.new(1, -12, 0, 8), BackgroundColor3 = BTN, BorderSizePixel = 0 }, slRow)
+local track = mk("Frame", { Position = UDim2.new(0, 6, 0, 22), Size = UDim2.new(1, -12, 0, 8), BackgroundColor3 = BTN, BorderSizePixel = 0 }, slRow)
 round(track, 4)
 local fill = mk("Frame", { Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = BLUE, BorderSizePixel = 0 }, track)
 round(fill, 4)
-local hit = mk("Frame", { Position = UDim2.new(0, 0, 0, 16), Size = UDim2.new(1, 0, 0, 22), BackgroundTransparency = 1, Active = true }, slRow)
+local hit = mk("Frame", { Position = UDim2.new(0, 0, 0, 14), Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1, Active = true }, slRow)
 
 local dragSl = false
 local function setTransFromX(x)
@@ -431,8 +434,50 @@ bind(UIS.InputEnded, function(i)
     end
 end)
 
-addBtn(body,
-    function() return "Двигать кнопки: " .. (moveMode and "ВКЛ" or "ВЫКЛ") end,
+-- Регулировка размера кнопок
+local sizeUpds = {}
+local function addSizeRow(label, key)
+    local r = mk("Frame", { Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, LayoutOrder = nextO() }, body)
+    local lbl = mk("TextLabel", {
+        Size = UDim2.new(1, -76, 1, 0),
+        BackgroundTransparency = 1,
+        TextColor3 = TXT,
+        Font = Enum.Font.Gotham,
+        TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, r)
+    local function upd() lbl.Text = label .. ": " .. CFG[key] end
+    local function stepBtn(sym, dx, delta)
+        local b = mk("TextButton", {
+            Size = UDim2.fromOffset(34, 24),
+            Position = UDim2.new(1, dx, 0, 0),
+            BackgroundColor3 = BTN,
+            TextColor3 = TXT,
+            Font = Enum.Font.GothamBold,
+            TextSize = 15,
+            Text = sym,
+        }, r)
+        round(b, 6)
+        b.MouseButton1Click:Connect(function()
+            CFG[key] = math.clamp(CFG[key] + delta, 24, 120)
+            saveCfg(); upd(); applyVisuals()
+        end)
+    end
+    stepBtn("−", -72, -4)
+    stepBtn("+", -34, 4)
+    upd()
+    sizeUpds[#sizeUpds + 1] = upd
+end
+
+addSizeRow("Размер WASD", "wasdSz")
+addSizeRow("Размер прыжка", "jmpSz")
+addSizeRow("Размер ShiftLock", "slSz")
+
+local actRow = mk("Frame", { Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, LayoutOrder = nextO() }, body)
+mk("UIGridLayout", { CellSize = UDim2.new(0.5, -2, 1, 0), CellPadding = UDim2.fromOffset(4, 0) }, actRow)
+
+addBtn(actRow,
+    function() return moveMode and "Двигать: ВКЛ" or "Двигать: ВЫКЛ" end,
     function()
         moveMode = not moveMode
         if moveMode then
@@ -442,15 +487,18 @@ addBtn(body,
     end,
     function() return moveMode and GOLD or BTN end)
 
-addBtn(body,
-    function() return "Сбросить позиции кнопок" end,
+addBtn(actRow,
+    function() return "Сброс кнопок" end,
     function()
         local map = { {bW,"wX","wY"}, {bA,"aX","aY"}, {bS,"sX","sY"}, {bD,"dX","dY"}, {jmpBtn,"jmpX","jmpY"}, {slBtn,"slX","slY"} }
         for _, m in ipairs(map) do
             CFG[m[2]], CFG[m[3]] = DEFAULTS[m[2]], DEFAULTS[m[3]]
             m[1].Position = UDim2.fromScale(CFG[m[2]], CFG[m[3]])
         end
+        CFG.wasdSz, CFG.jmpSz, CFG.slSz = DEFAULTS.wasdSz, DEFAULTS.jmpSz, DEFAULTS.slSz
+        for _, u in ipairs(sizeUpds) do u() end
         saveCfg()
+        applyVisuals()
     end)
 
 addBtn(body,
@@ -458,10 +506,20 @@ addBtn(body,
     function() CFG.hideFab = not CFG.hideFab; saveCfg(); syncFab() end,
     function() return CFG.hideFab and GREEN or BTN end)
 
+local function setBtnSize(b, sz, ratio)
+    b.Size = UDim2.fromOffset(sz, sz)
+    b.TextSize = math.clamp(math.floor(sz * ratio), 9, 32)
+end
+
 applyVisuals = function()
-    for _, b in ipairs(wasdBtns) do b.Visible = CFG.showWASD end
+    for _, b in ipairs(wasdBtns) do
+        b.Visible = CFG.showWASD
+        setBtnSize(b, CFG.wasdSz, 0.36)
+    end
     jmpBtn.Visible = CFG.showJump
+    setBtnSize(jmpBtn, CFG.jmpSz, 0.28)
     slBtn.Visible = CFG.showSL
+    setBtnSize(slBtn, CFG.slSz, 0.32)
     cross.Visible = slOn and CFG.showSL
 
     local tr = moveMode and math.min(CFG.trans, 0.35) or math.clamp(CFG.trans, 0, 1)
