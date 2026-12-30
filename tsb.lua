@@ -1,618 +1,510 @@
--- tsb_combatgui_custom.lua
--- Target: The Strongest Battlegrounds (PlaceId 10449761463) / Delta Executor (Mobile-only)
--- Coordinate system: Roblox Y-up, right-handed, studs, facing via CFrame.LookVector dot.
-
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
-local CoreGui = game:GetService("CoreGui")
+local UIS = game:GetService("UserInputService")
+local HS = game:GetService("HttpService")
 
-local LocalPlayer = Players.LocalPlayer
-if not LocalPlayer then return end
+local LP = Players.LocalPlayer
+local PG = LP:WaitForChild("PlayerGui")
+local env = (getgenv and getgenv()) or _G
 
-local Env = (type(getgenv) == "function" and getgenv()) or _G
-if type(Env.AERO_TSB_CG_CLEANUP) == "function" then
-	pcall(Env.AERO_TSB_CG_CLEANUP)
+if env.__WASD_STOP then
+    pcall(env.__WASD_STOP)
 end
 
-local fnGetHui = type(gethui) == "function" and gethui or nil
-local fnHookMeta = type(hookmetamethod) == "function" and hookmetamethod or nil
-local fnGetMethod = type(getnamecallmethod) == "function" and getnamecallmethod or nil
-local fnCheckCaller = type(checkcaller) == "function" and checkcaller or nil
-local fnNewCClosure = type(newcclosure) == "function" and newcclosure or nil
-
-local SafeParent = CoreGui
-if fnGetHui then
-	local ok, hui = pcall(fnGetHui)
-	if ok and hui then SafeParent = hui end
-end
-
--- ============================================================================
--- SINGLE BUILD-DEPENDENT & TUNING CONFIG
--- ============================================================================
-local Config = {
-	BuildData = {
-		-- Verified on PlaceId 10449761463 via Dump V2:
-		PlaceIdVerified = 10449761463,
-		CommunicateRemoteName = "Communicate",
-		VerifiedM1ComboIds = {
-			["17889458563"] = true, ["17889461810"] = true,
-			["17889471098"] = true, ["17889290569"] = true,
-			["16515503507"] = true, ["16515520431"] = true,
-			["16515448089"] = true, ["16552234590"] = true,
-		},
-		-- Core walk/idle IDs seen in Dump V2 + 7815618175 (seen on 4 players walking; semantic label unverified)
-		AnimBlacklist = {
-			["7807831448"] = true,
-			["14516273501"] = true,
-			["180436148"] = true,
-			["7815618175"] = true,
-		},
-		-- Counter names: "prey's peril" verified in Dump V2; remaining keywords from memory, unverified
-		CounterKeywords = { "prey's peril", "counter", "split second", "death counter", "peril", "stance" },
-		CounterAnimIds = {},
-
-		-- Unverified state attributes/names (from memory, build unknown)
-		BlockStateAttrs = { "Blocking", "Block", "IsBlocking" },
-		DisableAttrs = { "Ragdoll", "Stunned", "Freeze", "Dead" },
-		DisableChildren = { "Ragdoll", "Stun", "Stunned", "Freeze" },
-
-		-- TSB names local sounds literally "Sound" (Dump V2); populate exact ID via [Learn Block Sound]
-		BlockHitSoundIds = {},
-		-- Optional exact AnimId -> slot (1..4) mapping
-		AnimSkillSlotMap = {},
-	},
-
-	-- All ranges and timings below are UNCALIBRATED defaults (adjustable in Settings)
-	Defaults = {
-		M1Range = 14,
-		SkillRanges = { 20, 22, 24, 26 }, -- Skills 1, 2, 3, 4 in studs
-	},
-
-	Tuning = {
-		ScanInterval = 0.05,            -- 20 Hz loop (low CPU/network load)
-		MinNetInterval = 0.08,          -- anti-spam rate limit for FireServer
-		M1Range = 14,
-		SkillRanges = { 20, 22, 24, 26 },
-		FacingDotMin = 0.30,
-		AutoBlockHold = 0.44,
-		BlockRetriggerCd = 0.14,
-
-		EnemyDashRange = 34,
-		EnemyDashSpeed = 40,            -- studs/s (front dash or side dash toward us)
-		EnemyDashHold = 0.78,
-		EnemyDashCd = 0.35,
-
-		CounterWarnRange = 38,
-		CounterWarnDuration = 2.0,
-
-		BlockHitContactRange = 14.5,
-		BlockHitImpulse = 7.0,          -- studs/s pushback while blocking without HP drop
-		M1AfterBlockDelay = 0.045,
-		BlockReleaseToM1Gap = 0.03,
-		SingleM1Hold = 0.025,           -- short press+release prevents 2nd auto-M1
-		SingleM1Cooldown = 0.55,        -- hard lock guarantees strictly 1x M1 (Black Flash window)
-
-		OwnSideDashEnemyRange = 22,
-		OwnSideDashM1Delay = 0.14,
-		OwnSideDashCd = 0.65,
-		OwnSideDashFallbackSpeed = 35,  -- used only if __namecall hook is unavailable
-
-		TeleportBackOffset = 3.5,
-		MaxValidCoord = 1e6,
-	},
-
-	Features = {
-		AutoBlock = true,
-		AutoBlockOnlyTarget = false,
-		CounterNotifier = true,
-		M1AfterBlock = true,            -- STRICTLY 1x M1 after confirmed block hit
-		M1AfterEnemyDash = true,        -- block enemy dash/side dash -> 1x M1 ONLY if they hit block
-		AutoM1AfterSideDash = true,     -- 1x M1 after OUR side dash (Q+A / Q+D)
-	},
-
-	TargetUserId = nil, -- nil = ALL / Nearest
+local CFG_FILE = "wasd_ctrl_cfg.json"
+local CFG = {
+    noAutoJump = true,
+    hideTouch = true,
+    showWASD = true,
+    showJump = true,
+    showSL = true,
+    hideFab = true,
+    trans = 0.25,
+    menuX = 0.5, menuY = 0.30,
+    fabX = 0.06, fabY = 0.14,
+    wasdX = 0.15, wasdY = 0.72,
+    jmpX = 0.88, jmpY = 0.78,
+    slX = 0.88, slY = 0.56,
 }
 
--- ============================================================================
--- LIFECYCLE & SAFE HELPERS
--- ============================================================================
-local Alive = true
-local Conns, LocalCharConns, PlayerConns = {}, {}, {}
-local SetStatus = function(_) end
-local ShowCounterBanner = function(_) end
+pcall(function()
+    if isfile and isfile(CFG_FILE) then
+        local t = HS:JSONDecode(readfile(CFG_FILE))
+        if type(t) == "table" then
+            for k, v in pairs(CFG) do
+                if type(t[k]) == type(v) then CFG[k] = t[k] end
+            end
+        end
+    end
+end)
 
-local function track(c, bucket)
-	if c then table.insert(bucket or Conns, c) end
-	return c
+local function saveCfg()
+    pcall(function()
+        if writefile then writefile(CFG_FILE, HS:JSONEncode(CFG)) end
+    end)
 end
 
-local function clearBucket(b)
-	for i = #b, 1, -1 do
-		local c = b[i]
-		if c and c.Connected then pcall(function() c:Disconnect() end) end
-		b[i] = nil
-	end
+local alive = true
+local conns = {}
+local function bind(sig, fn)
+    local c = sig:Connect(fn)
+    conns[#conns + 1] = c
+    return c
 end
 
-local function isFinite(n)
-	return type(n) == "number" and n == n and math.abs(n) < Config.Tuning.MaxValidCoord
+local held = { W = false, A = false, S = false, D = false, J = false }
+local wasMoving = false
+local slOn = false
+local moveMode = false
+local savedTouchEn = nil
+
+local function getHum()
+    local ch = LP.Character
+    return ch and ch:FindFirstChildOfClass("Humanoid"), ch and ch:FindFirstChild("HumanoidRootPart")
 end
 
-local function validVec3(v)
-	return typeof(v) == "Vector3" and isFinite(v.X) and isFinite(v.Y) and isFinite(v.Z)
+local function applyAutoJump(ch)
+    if not alive or not ch then return end
+    local hum = ch:WaitForChild("Humanoid", 5)
+    if not hum then return end
+    if CFG.noAutoJump then hum.AutoJumpEnabled = false end
+    bind(hum:GetPropertyChangedSignal("AutoJumpEnabled"), function()
+        if alive and CFG.noAutoJump and hum.AutoJumpEnabled then
+            hum.AutoJumpEnabled = false
+        end
+    end)
 end
 
-local function numId(str)
-	return type(str) == "string" and (str:match("(%d+)") or str) or ""
+if LP.Character then task.spawn(applyAutoJump, LP.Character) end
+bind(LP.CharacterAdded, function(ch)
+    task.wait(0.1)
+    applyAutoJump(ch)
+end)
+
+local function applyTouchGui()
+    local tg = PG:FindFirstChild("TouchGui")
+    if not tg or not tg:IsA("ScreenGui") then return end
+    if CFG.hideTouch then
+        if savedTouchEn == nil then savedTouchEn = tg.Enabled end
+        tg.Enabled = false
+    elseif savedTouchEn ~= nil then
+        tg.Enabled = savedTouchEn
+        savedTouchEn = nil
+    end
 end
 
-local function hasWord(str, list)
-	if type(str) ~= "string" or str == "" then return false end
-	local low = string.lower(str)
-	for _, w in ipairs(list) do
-		if string.find(low, w, 1, true) then return true end
-	end
-	return false
+applyTouchGui()
+bind(PG.ChildAdded, function(ch)
+    if ch.Name == "TouchGui" then
+        task.defer(applyTouchGui)
+    end
+end)
+
+local function setShiftLock(state)
+    slOn = state
+    local hum = getHum()
+    if hum and not slOn then
+        hum.AutoRotate = true
+        hum.CameraOffset = Vector3.zero
+    end
 end
 
-local function getParts(p)
-	local c = p and p.Character
-	if not c or not c.Parent then return nil, nil, nil end
-	local h = c:FindFirstChildOfClass("Humanoid")
-	local r = c:FindFirstChild("HumanoidRootPart")
-	if not h or not r or h.Health <= 0 or not validVec3(r.Position) then return nil, nil, nil end
-	return c, h, r
+bind(RunService.RenderStepped, function()
+    if not alive then return end
+    local hum, hrp = getHum()
+    if not hum then return end
+
+    local mx = (held.D and 1 or 0) - (held.A and 1 or 0)
+    local mz = (held.S and 1 or 0) - (held.W and 1 or 0)
+    if mx ~= 0 or mz ~= 0 then
+        local dir = Vector3.new(mx, 0, mz)
+        if dir.Magnitude > 1 then dir = dir.Unit end
+        hum:Move(dir, true)
+        wasMoving = true
+    elseif wasMoving then
+        hum:Move(Vector3.zero, true)
+        wasMoving = false
+    end
+
+    if held.J then
+        hum.Jump = true
+    end
+
+    if slOn and hrp then
+        local cam = workspace.CurrentCamera
+        if cam then
+            hum.AutoRotate = false
+            hum.CameraOffset = Vector3.new(1.75, 0, 0)
+            local lv = cam.CFrame.LookVector
+            local flat = Vector3.new(lv.X, 0, lv.Z)
+            if flat.Magnitude > 0.01 then
+                hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + flat)
+            end
+        end
+    end
+end)
+local gui = Instance.new("ScreenGui")
+gui.Name = "WasdCtrlGui"
+gui.ResetOnSpawn = false
+gui.DisplayOrder = 999
+local old = PG:FindFirstChild("WasdCtrlGui")
+if old then old:Destroy() end
+gui.Parent = PG
+
+local function mk(cls, props, parent)
+    local o = Instance.new(cls)
+    for k, v in pairs(props) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+local function round(p, r)
+    mk("UICorner", { CornerRadius = UDim.new(0, r or 8) }, p)
 end
 
-local function isDisabled(c, h)
-	if not c or not h or h.Health <= 0 then return true end
-	local st = h:GetState()
-	if st == Enum.HumanoidStateType.Dead or st == Enum.HumanoidStateType.Physics then return true end
-	for _, a in ipairs(Config.BuildData.DisableAttrs) do
-		if c:GetAttribute(a) == true then return true end
-	end
-	for _, n in ipairs(Config.BuildData.DisableChildren) do
-		if c:FindFirstChild(n) then return true end
-	end
-	return false
+local BG = Color3.fromRGB(28, 30, 38)
+local BTN = Color3.fromRGB(48, 52, 66)
+local TXT = Color3.fromRGB(240, 240, 245)
+local BLUE = Color3.fromRGB(60, 110, 230)
+local GREEN = Color3.fromRGB(40, 130, 75)
+local RED = Color3.fromRGB(130, 50, 50)
+local GOLD = Color3.fromRGB(210, 165, 45)
+
+local function vpSize()
+    local c = workspace.CurrentCamera
+    return (c and c.ViewportSize) or Vector2.new(1000, 600)
 end
 
-local function isManualBlockAttr(c)
-	if not c then return false end
-	for _, a in ipairs(Config.BuildData.BlockStateAttrs) do
-		if c:GetAttribute(a) == true then return true end
-		local ch = c:FindFirstChild(a)
-		if ch then
-			if ch:IsA("BoolValue") then
-				if ch.Value then return true end
-			else
-				return true
-			end
-		end
-	end
-	return false
+local function makeDrag(hit, target, kx, ky, onTap, onlyMoveMode)
+    local inp, sp, si, moved
+    hit.InputBegan:Connect(function(i)
+        if onlyMoveMode and not moveMode then return end
+        if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+            inp, sp, si, moved = i, target.Position, i.Position, false
+        end
+    end)
+    bind(UIS.InputChanged, function(i)
+        if not inp then return end
+        local isT = inp.UserInputType == Enum.UserInputType.Touch and i == inp
+        local isM = inp.UserInputType == Enum.UserInputType.MouseButton1 and i.UserInputType == Enum.UserInputType.MouseMovement
+        if isT or isM then
+            local d = i.Position - si
+            if d.Magnitude > 6 then moved = true end
+            if moved then
+                local vp = vpSize()
+                local nx = math.clamp(sp.X.Scale + d.X / math.max(1, vp.X), 0.04, 0.96)
+                local ny = math.clamp(sp.Y.Scale + d.Y / math.max(1, vp.Y), 0.05, 0.95)
+                target.Position = UDim2.fromScale(nx, ny)
+            end
+        end
+    end)
+    bind(UIS.InputEnded, function(i)
+        if inp == i then
+            if moved then
+                CFG[kx] = tonumber(string.format("%.4f", target.Position.X.Scale))
+                CFG[ky] = tonumber(string.format("%.4f", target.Position.Y.Scale))
+                saveCfg()
+            elseif onTap then
+                onTap()
+            end
+            inp = nil
+        end
+    end)
 end
 
-local function findNearestEnemy(maxRange)
-	local _, _, lR = getParts(LocalPlayer)
-	if not lR then return nil, math.huge end
-	local bestP, bestD = nil, maxRange or math.huge
-	for _, p in ipairs(Players:GetPlayers()) do
-		if p ~= LocalPlayer then
-			local eC, eH, eR = getParts(p)
-			if eC and eH and eR and not isDisabled(eC, eH) then
-				local d = (eR.Position - lR.Position).Magnitude
-				if d < bestD then
-					bestD = d
-					bestP = p
-				end
-			end
-		end
-	end
-	return bestP, bestD
+-- Прицел по центру экрана для Shift-Lock
+local cross = mk("Frame", {
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.fromScale(0.5, 0.5),
+    Size = UDim2.fromOffset(6, 6),
+    BackgroundColor3 = Color3.new(1, 1, 1),
+    BorderSizePixel = 0,
+    Visible = false,
+}, gui)
+round(cross, 3)
+mk("UIStroke", { Color = Color3.new(0, 0, 0), Thickness = 1.5 }, cross)
+
+-- Кнопки управления (WASD, Прыжок, Shift-Lock)
+local ctrlBtns, ctrlStrokes = {}, {}
+
+local function makeCtrlBtn(parent, txt, pos, size)
+    local b = mk("TextButton", {
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = pos,
+        Size = size,
+        BackgroundColor3 = BG,
+        TextColor3 = TXT,
+        Font = Enum.Font.GothamBold,
+        TextSize = 18,
+        Text = txt,
+        AutoButtonColor = false,
+    }, parent)
+    round(b, 10)
+    local st = mk("UIStroke", { Color = TXT, Thickness = 1.5, Transparency = 0.4 }, b)
+    ctrlBtns[#ctrlBtns + 1] = b
+    ctrlStrokes[#ctrlStrokes + 1] = st
+    return b
 end
 
--- ============================================================================
--- VERIFIED MOBILE-SAFE NETWORK INPUT (Communicate:FireServer, NO PC EMULATION)
--- ============================================================================
-local Net = {
-	LastSendTime = 0,
-	ManualBlockKeyHeld = false,
-	HookInstalled = false,
-	OldNamecall = nil,
-}
+local wasdBox = mk("Frame", {
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.fromScale(CFG.wasdX, CFG.wasdY),
+    Size = UDim2.fromOffset(162, 108),
+    BackgroundTransparency = 1,
+}, gui)
 
-local function getAimMouseCFrame()
-	local _, _, lR = getParts(LocalPlayer)
-	if not lR then return CFrame.new() end
-	local tgt = Config.TargetUserId and Players:GetPlayerByUserId(Config.TargetUserId) or nil
-	if tgt then
-		local _, _, tR = getParts(tgt)
-		if tR and (tR.Position - lR.Position).Magnitude <= 28 then
-			return CFrame.new(tR.Position)
-		end
-	end
-	local nearP = findNearestEnemy(22)
-	if nearP then
-		local _, _, nR = getParts(nearP)
-		if nR then return CFrame.new(nR.Position) end
-	end
-	return CFrame.new(lR.Position + lR.CFrame.LookVector * 8)
+local bW = makeCtrlBtn(wasdBox, "W", UDim2.new(0.5, 0, 0, 25), UDim2.fromOffset(50, 50))
+local bA = makeCtrlBtn(wasdBox, "A", UDim2.new(0.5, -54, 0, 79), UDim2.fromOffset(50, 50))
+local bS = makeCtrlBtn(wasdBox, "S", UDim2.new(0.5, 0, 0, 79), UDim2.fromOffset(50, 50))
+local bD = makeCtrlBtn(wasdBox, "D", UDim2.new(0.5, 54, 0, 79), UDim2.fromOffset(50, 50))
+
+local jmpBtn = makeCtrlBtn(gui, "JMP", UDim2.fromScale(CFG.jmpX, CFG.jmpY), UDim2.fromOffset(62, 62))
+local slBtn = makeCtrlBtn(gui, "SL", UDim2.fromScale(CFG.slX, CFG.slY), UDim2.fromOffset(54, 54))
+
+local function bindHold(btn, key)
+    local activeInp = nil
+    btn.InputBegan:Connect(function(i)
+        if moveMode then return end
+        if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+            activeInp = i
+            held[key] = true
+        end
+    end)
+    bind(UIS.InputEnded, function(i)
+        if activeInp == i then
+            activeInp = nil
+            held[key] = false
+        end
+    end)
 end
 
-local function sendCommunicate(payload, isRelease)
-	local now = os.clock()
-	if not isRelease and (now - Net.LastSendTime) < Config.Tuning.MinNetInterval then
-		return false
-	end
-	local c = LocalPlayer.Character
-	if not c then return false end
-	local rem = c:FindFirstChild(Config.BuildData.CommunicateRemoteName)
-	if rem and rem:IsA("RemoteEvent") then
-		Net.LastSendTime = now
-		return pcall(function() rem:FireServer(payload) end)
-	end
-	return false
+bindHold(bW, "W"); bindHold(bA, "A"); bindHold(bS, "S"); bindHold(bD, "D"); bindHold(jmpBtn, "J")
+
+for _, b in ipairs({ bW, bA, bS, bD }) do
+    makeDrag(b, wasdBox, "wasdX", "wasdY", nil, true)
+end
+makeDrag(jmpBtn, jmpBtn, "jmpX", "jmpY", nil, true)
+makeDrag(slBtn, slBtn, "slX", "slY", nil, true)
+
+local applyVisuals
+
+slBtn.InputBegan:Connect(function(i)
+    if moveMode then return end
+    if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+        setShiftLock(not slOn)
+        applyVisuals()
+    end
+end)
+
+-- Перетаскиваемое меню настроек
+local root = mk("Frame", {
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.fromScale(CFG.menuX, CFG.menuY),
+    Size = UDim2.fromOffset(230, 0),
+    AutomaticSize = Enum.AutomaticSize.Y,
+    BackgroundColor3 = BG,
+    BorderSizePixel = 0,
+    Visible = true,
+}, gui)
+round(root, 8)
+mk("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 4) }, root)
+
+local title = mk("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 28),
+    BackgroundColor3 = BLUE,
+    Active = true,
+    Text = "  Управление (тяни)",
+    TextColor3 = TXT,
+    Font = Enum.Font.GothamBold,
+    TextSize = 13,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    LayoutOrder = 0,
+}, root)
+round(title, 8)
+makeDrag(title, root, "menuX", "menuY", nil, false)
+
+local function tbtn(txt, x)
+    return mk("TextButton", {
+        Size = UDim2.fromOffset(26, 28),
+        Position = UDim2.new(1, x, 0, 0),
+        BackgroundTransparency = 1,
+        Text = txt,
+        TextColor3 = TXT,
+        Font = Enum.Font.GothamBold,
+        TextSize = 15,
+    }, title)
+end
+local closeBtn = tbtn("✕", -26)
+local minBtn = tbtn("–", -52)
+
+local body = mk("Frame", {
+    Size = UDim2.new(1, 0, 0, 0),
+    AutomaticSize = Enum.AutomaticSize.Y,
+    BackgroundTransparency = 1,
+    LayoutOrder = 1,
+}, root)
+mk("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 4) }, body)
+mk("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6) }, body)
+
+-- Кнопка сворачивания (невидима при свёрнутом меню, если включено)
+local fab = mk("TextButton", {
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.fromScale(CFG.fabX, CFG.fabY),
+    Size = UDim2.fromOffset(42, 42),
+    BackgroundColor3 = BLUE,
+    Text = "M",
+    TextColor3 = TXT,
+    Font = Enum.Font.GothamBold,
+    TextSize = 18,
+    AutoButtonColor = false,
+    ZIndex = 20,
+}, gui)
+round(fab, 21)
+local fabStroke = mk("UIStroke", { Color = TXT, Thickness = 1.5, Transparency = 0.4 }, fab)
+
+local function syncFab()
+    if (not root.Visible) and CFG.hideFab then
+        fab.BackgroundTransparency = 1
+        fab.TextTransparency = 1
+        fabStroke.Transparency = 1
+    else
+        fab.BackgroundTransparency = 0.2
+        fab.TextTransparency = 0
+        fabStroke.Transparency = 0.4
+    end
 end
 
-local function netBlockDown()
-	return sendCommunicate({
-		Tick = 1,
-		Goal = "KeyPress",
-		Key = Enum.KeyCode.F,
-		MousePos = getAimMouseCFrame(),
-	}, false)
+makeDrag(fab, fab, "fabX", "fabY", function()
+    root.Visible = not root.Visible
+    syncFab()
+end, false)
+
+minBtn.MouseButton1Click:Connect(function() root.Visible = false; syncFab() end)
+closeBtn.MouseButton1Click:Connect(function() env.__WASD_STOP() end)
+
+local order = 0
+local function nextO() order = order + 1; return order end
+
+local function addBtn(parent, txtFn, fn, colFn, sz)
+    local b = mk("TextButton", {
+        Size = sz or UDim2.new(1, 0, 0, 26),
+        BackgroundColor3 = BTN,
+        TextColor3 = TXT,
+        Font = Enum.Font.GothamBold,
+        TextSize = 12,
+        LayoutOrder = nextO(),
+    }, parent)
+    round(b, 6)
+    local function upd()
+        b.Text = txtFn()
+        if colFn then b.BackgroundColor3 = colFn() end
+    end
+    upd()
+    b.MouseButton1Click:Connect(function() fn(); upd() end)
+    return b, upd
 end
 
-local function netBlockUp()
-	return sendCommunicate({
-		Goal = "KeyRelease",
-		Key = Enum.KeyCode.F,
-		Tick = 1,
-	}, true)
+addBtn(body,
+    function() return "Автопрыжок: " .. (CFG.noAutoJump and "ВЫКЛ" or "ВКЛ") end,
+    function()
+        CFG.noAutoJump = not CFG.noAutoJump
+        saveCfg()
+        local hum = getHum()
+        if hum then hum.AutoJumpEnabled = not CFG.noAutoJump end
+    end,
+    function() return CFG.noAutoJump and GREEN or RED end)
+
+addBtn(body,
+    function() return "Родной джойстик: " .. (CFG.hideTouch and "СКРЫТ" or "ВИДЕН") end,
+    function() CFG.hideTouch = not CFG.hideTouch; saveCfg(); applyTouchGui() end,
+    function() return CFG.hideTouch and GREEN or BTN end)
+
+local row = mk("Frame", { Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, LayoutOrder = nextO() }, body)
+mk("UIGridLayout", { CellSize = UDim2.new(1 / 3, -3, 1, 0), CellPadding = UDim2.fromOffset(4, 0) }, row)
+addBtn(row, function() return "WASD" end, function() CFG.showWASD = not CFG.showWASD; saveCfg(); applyVisuals() end, function() return CFG.showWASD and GREEN or RED end)
+addBtn(row, function() return "Прыжок" end, function() CFG.showJump = not CFG.showJump; saveCfg(); applyVisuals() end, function() return CFG.showJump and GREEN or RED end)
+addBtn(row, function() return "ShiftLock" end, function() CFG.showSL = not CFG.showSL; if not CFG.showSL then setShiftLock(false) end; saveCfg(); applyVisuals() end, function() return CFG.showSL and GREEN or RED end)
+
+-- Ползунок прозрачности (0%–100%)
+local slRow = mk("Frame", { Size = UDim2.new(1, 0, 0, 38), BackgroundTransparency = 1, LayoutOrder = nextO() }, body)
+local slLbl = mk("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 18),
+    BackgroundTransparency = 1,
+    TextColor3 = TXT,
+    Font = Enum.Font.Gotham,
+    TextSize = 12,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, slRow)
+local track = mk("Frame", { Position = UDim2.new(0, 6, 0, 24), Size = UDim2.new(1, -12, 0, 8), BackgroundColor3 = BTN, BorderSizePixel = 0 }, slRow)
+round(track, 4)
+local fill = mk("Frame", { Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = BLUE, BorderSizePixel = 0 }, track)
+round(fill, 4)
+local hit = mk("Frame", { Position = UDim2.new(0, 0, 0, 16), Size = UDim2.new(1, 0, 0, 22), BackgroundTransparency = 1, Active = true }, slRow)
+
+local dragSl = false
+local function setTransFromX(x)
+    local w = track.AbsoluteSize.X
+    if w <= 0 then return end
+    CFG.trans = math.floor(math.clamp((x - track.AbsolutePosition.X) / w, 0, 1) * 20 + 0.5) / 20
+    applyVisuals()
+end
+hit.InputBegan:Connect(function(i)
+    if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragSl = true; setTransFromX(i.Position.X)
+    end
+end)
+bind(UIS.InputChanged, function(i)
+    if dragSl and (i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseMovement) then
+        setTransFromX(i.Position.X)
+    end
+end)
+bind(UIS.InputEnded, function(i)
+    if dragSl and (i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1) then
+        dragSl = false; saveCfg()
+    end
+end)
+
+addBtn(body,
+    function() return "Двигать кнопки: " .. (moveMode and "ВКЛ" or "ВЫКЛ") end,
+    function() moveMode = not moveMode; applyVisuals() end,
+    function() return moveMode and GOLD or BTN end)
+
+addBtn(body,
+    function() return "Скрывать кнопку M: " .. (CFG.hideFab and "ВКЛ" or "ВЫКЛ") end,
+    function() CFG.hideFab = not CFG.hideFab; saveCfg(); syncFab() end,
+    function() return CFG.hideFab and GREEN or BTN end)
+
+applyVisuals = function()
+    wasdBox.Visible = CFG.showWASD
+    jmpBtn.Visible = CFG.showJump
+    slBtn.Visible = CFG.showSL
+    cross.Visible = slOn and CFG.showSL
+
+    local tr = moveMode and math.min(CFG.trans, 0.35) or math.clamp(CFG.trans, 0, 1)
+    for i, b in ipairs(ctrlBtns) do
+        b.BackgroundTransparency = tr
+        b.TextTransparency = tr
+        b.BackgroundColor3 = (b == slBtn and slOn) and GREEN or BG
+        local st = ctrlStrokes[i]
+        st.Color = moveMode and GOLD or TXT
+        st.Transparency = (tr >= 0.99) and 1 or math.clamp(tr + 0.25, 0, 1)
+    end
+    fill.Size = UDim2.new(CFG.trans, 0, 1, 0)
+    slLbl.Text = "Прозрачность кнопок: " .. math.floor(CFG.trans * 100 + 0.5) .. "%"
 end
 
--- Sends STRICTLY ONE Mobile M1 (short press + immediate release prevents 2nd auto-M1)
-local function netSingleM1()
-	local ok = sendCommunicate({
-		Tick = 1,
-		Mobile = true,
-		Goal = "LeftClick",
-		MousePos = getAimMouseCFrame(),
-	}, true)
-	if ok then
-		task.delay(Config.Tuning.SingleM1Hold, function()
-			if Alive then
-				sendCommunicate({
-					Mobile = true,
-					Goal = "LeftClickRelease",
-					Tick = 1,
-				}, true)
-			end
-		end)
-	end
-	return ok
+applyVisuals()
+syncFab()
+
+env.__WASD_STOP = function()
+    alive = false
+    setShiftLock(false)
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    table.clear(conns)
+    local hum = getHum()
+    if hum then hum.AutoJumpEnabled = true end
+    if savedTouchEn ~= nil then
+        local tg = PG:FindFirstChild("TouchGui")
+        if tg and tg:IsA("ScreenGui") then tg.Enabled = savedTouchEn end
+    end
+    pcall(function() if gui and gui.Parent then gui:Destroy() end end)
 end
-
--- ============================================================================
--- COMBAT ENGINE
--- ============================================================================
-local Combat = {
-	AutoBlocking = false,
-	BlockReason = "None", -- "Auto" | "Dash" | "Manual" | "None"
-	BlockSource = nil,
-	BlockExpire = 0,
-	LastBlockEnd = 0,
-	HpAtBlock = 100,
-	BlockBroken = false,
-
-	M1ConsumedThisBlock = false,
-	PendingM1 = false,
-	LastM1Time = 0,
-
-	LastDashBlockBy = {},
-	LastOwnSideDashM1 = 0,
-	PrevLocalVelXZ = Vector3.zero,
-	PrevManualBlock = false,
-
-	LearningBlockSound = false,
-	LastEnemyAnimId = "",
-	CounterWarnUntil = 0,
-}
-
-local function isBlockingNow()
-	local c = LocalPlayer.Character
-	return Combat.AutoBlocking or Net.ManualBlockKeyHeld or isManualBlockAttr(c)
-end
-
-local function stopAutoBlock()
-	if not Combat.AutoBlocking then return end
-	Combat.AutoBlocking = false
-	Combat.LastBlockEnd = os.clock()
-	netBlockUp()
-end
-
-local function startAutoBlock(reason, attacker, holdSec)
-	local now = os.clock()
-	local c, h = getParts(LocalPlayer)
-	if not c or not h or isDisabled(c, h) then return false end
-
-	if Combat.AutoBlocking then
-		if reason == "Dash" then
-			Combat.BlockReason = "Dash"
-			Combat.BlockSource = attacker
-		end
-		Combat.BlockExpire = math.max(Combat.BlockExpire, now + holdSec)
-		return true
-	end
-
-	if (now - Combat.LastBlockEnd) < Config.Tuning.BlockRetriggerCd then return false end
-	if not netBlockDown() then return false end
-
-	Combat.AutoBlocking = true
-	Combat.BlockReason = reason
-	Combat.BlockSource = attacker
-	Combat.BlockExpire = now + holdSec
-	Combat.HpAtBlock = h.Health
-	Combat.BlockBroken = false
-	Combat.M1ConsumedThisBlock = false
-	return true
-end
-
-local function fireSingleM1AfterHit(tag)
-	if Combat.M1ConsumedThisBlock or Combat.PendingM1 or Combat.BlockBroken then return end
-	local now = os.clock()
-	if (now - Combat.LastM1Time) < Config.Tuning.SingleM1Cooldown then return end
-
-	local reason = Combat.BlockReason
-	if not Combat.AutoBlocking and isBlockingNow() then reason = "Manual" end
-
-	if reason == "Dash" then
-		if not Config.Features.M1AfterEnemyDash then return end
-	else
-		if not Config.Features.M1AfterBlock then return end
-	end
-
-	-- Atomic single-shot lock: strictly ONE M1 per confirmed block impact
-	Combat.M1ConsumedThisBlock = true
-	Combat.PendingM1 = true
-	Combat.LastM1Time = now
-
-	task.spawn(function()
-		task.wait(Config.Tuning.M1AfterBlockDelay)
-		if not Alive then Combat.PendingM1 = false return end
-		local c, h = getParts(LocalPlayer)
-		if not c or not h or isDisabled(c, h) or Combat.BlockBroken then
-			Combat.PendingM1 = false
-			return
-		end
-		if Combat.AutoBlocking then
-			stopAutoBlock()
-			task.wait(Config.Tuning.BlockReleaseToM1Gap)
-		end
-		local c2, h2 = getParts(LocalPlayer)
-		if Alive and c2 and h2 and not isDisabled(c2, h2) and not Combat.BlockBroken then
-			if netSingleM1() then
-				Combat.LastM1Time = os.clock()
-				SetStatus("1x M1 (" .. reason .. "/" .. tag .. ")")
-			end
-		end
-		Combat.PendingM1 = false
-	end)
-end
-
-local function triggerOwnSideDashM1()
-	if not Alive or not Config.Features.AutoM1AfterSideDash then return end
-	local now = os.clock()
-	if (now - Combat.LastOwnSideDashM1) < Config.Tuning.OwnSideDashCd then return end
-	if (now - Combat.LastM1Time) < Config.Tuning.SingleM1Cooldown then return end
-
-	local nearEnemy = findNearestEnemy(Config.Tuning.OwnSideDashEnemyRange)
-	if not nearEnemy then return end
-
-	Combat.LastOwnSideDashM1 = now
-	Combat.LastM1Time = now
-	task.delay(Config.Tuning.OwnSideDashM1Delay, function()
-		if not Alive then return end
-		local c, h = getParts(LocalPlayer)
-		if c and h and not isDisabled(c, h) and not isBlockingNow() then
-			if netSingleM1() then
-				Combat.LastM1Time = os.clock()
-				SetStatus("1x M1 (Own SideDash)")
-			end
-		end
-	end)
-end
-
-local function doTeleport()
-	local lC, lH, lR = getParts(LocalPlayer)
-	if not lC or not lH or not lR or isDisabled(lC, lH) then return end
-	local tgt = Config.TargetUserId and Players:GetPlayerByUserId(Config.TargetUserId) or nil
-	if not tgt then tgt = findNearestEnemy(math.huge) end
-	if not tgt then SetStatus("TP: нет целей") return end
-	local _, _, tR = getParts(tgt)
-	if not tR then SetStatus("TP: цель недоступна") return end
-	local dest = tR.Position - tR.CFrame.LookVector * Config.Tuning.TeleportBackOffset
-	if validVec3(dest) then
-		lR.CFrame = CFrame.lookAt(dest, tR.Position)
-		SetStatus("TP -> " .. tgt.DisplayName)
-	end
-end
-
--- ============================================================================
--- LIGHTWEIGHT __namecall OBSERVER (OWN SIDE DASH A/D + MANUAL BLOCK F)
--- ============================================================================
-local function installNamecallObserver()
-	if Net.HookInstalled or not fnHookMeta or not fnGetMethod then return false end
-	local oldNc
-	local function detour(self, ...)
-		if Alive and fnCheckCaller and not fnCheckCaller() then
-			if fnGetMethod() == "FireServer" and typeof(self) == "Instance" and self.Name == Config.BuildData.CommunicateRemoteName then
-				local p = ...
-				if type(p) == "table" then
-					if p.Goal == "KeyPress" then
-						if p.Key == Enum.KeyCode.Q and (p.Dash == Enum.KeyCode.A or p.Dash == Enum.KeyCode.D) then
-							task.defer(triggerOwnSideDashM1)
-						elseif p.Key == Enum.KeyCode.F then
-							Net.ManualBlockKeyHeld = true
-						end
-					elseif p.Goal == "KeyRelease" and p.Key == Enum.KeyCode.F then
-						Net.ManualBlockKeyHeld = false
-					end
-				end
-			end
-		end
-		return oldNc(self, ...)
-	end
-	local wrapped = fnNewCClosure and fnNewCClosure(detour) or detour
-	local ok, prev = pcall(fnHookMeta, game, "__namecall", wrapped)
-	if ok and type(prev) == "function" then
-		oldNc, Net.OldNamecall, Net.HookInstalled = prev, prev, true
-		return true
-	end
-	return false
-end
-
-local function removeNamecallObserver()
-	if Net.HookInstalled and Net.OldNamecall and fnHookMeta then
-		pcall(fnHookMeta, game, "__namecall", Net.OldNamecall)
-		Net.HookInstalled, Net.OldNamecall = false, nil
-	end
-end
-
--- ============================================================================
--- LOCAL CHARACTER HOOKS (BLOCK SOUND LEARNING + HP BREAK CHECK)
--- ============================================================================
-local function hookLocalSound(snd)
-	if not snd or not snd:IsA("Sound") then return end
-	local function onPlay()
-		if not Alive then return end
-		local sid = numId(snd.SoundId)
-		if sid == "" then return end
-		if Combat.LearningBlockSound and isBlockingNow() then
-			Config.BuildData.BlockHitSoundIds[sid] = true
-			Combat.LearningBlockSound = false
-			SetStatus("Block Sound ID: " .. sid)
-			return
-		end
-		if isBlockingNow() and not Combat.BlockBroken and Config.BuildData.BlockHitSoundIds[sid] then
-			fireSingleM1AfterHit("Snd")
-		end
-	end
-	track(snd.Played:Connect(onPlay), LocalCharConns)
-end
-
-local function bindLocalChar(char)
-	clearBucket(LocalCharConns)
-	Combat.AutoBlocking = false
-	Combat.BlockBroken = false
-	Combat.M1ConsumedThisBlock = false
-	Combat.PendingM1 = false
-	Net.ManualBlockKeyHeld = false
-	if not char then return end
-
-	local hum = char:WaitForChild("Humanoid", 5)
-	if hum then
-		Combat.HpAtBlock = hum.Health
-		track(hum.HealthChanged:Connect(function(hp)
-			if isBlockingNow() and hp < (Combat.HpAtBlock - 0.5) then
-				Combat.BlockBroken = true
-			end
-		end), LocalCharConns)
-	end
-	for _, d in ipairs(char:GetDescendants()) do
-		if d:IsA("Sound") then hookLocalSound(d) end
-	end
-	track(char.DescendantAdded:Connect(function(d)
-		if Alive and d:IsA("Sound") then hookLocalSound(d) end
-	end), LocalCharConns)
-end
-
--- ============================================================================
--- ENEMY ANIMATIONS & COUNTER NOTIFIER (ALL CHARS INCL. UNDYING HERO)
--- ============================================================================
-local function resolveSkillRangeForEnemy(enemy, eChar, animId, trackObj)
-	if Config.BuildData.VerifiedM1ComboIds[animId] then
-		return Config.Tuning.M1Range
-	end
-	local mappedSlot = Config.BuildData.AnimSkillSlotMap[animId]
-	if mappedSlot and Config.Tuning.SkillRanges[mappedSlot] then
-		return Config.Tuning.SkillRanges[mappedSlot]
-	end
-
-	-- If enemy currently holds a Tool, match its hotbar slot 1..4 if possible
-	local equippedTool = eChar:FindFirstChildOfClass("Tool")
-	if equippedTool then
-		local bp = enemy:FindFirstChildOfClass("Backpack")
-		local slotIdx = 1
-		if bp then
-			local tools = {}
-			for _, t in ipairs(bp:GetChildren()) do
-				if t:IsA("Tool") then table.insert(tools, t.Name) end
-			end
-			table.insert(tools, equippedTool.Name)
-			table.sort(tools)
-			for idx, nm in ipairs(tools) do
-				if nm == equippedTool.Name then slotIdx = math.clamp(idx, 1, 4) break end
-			end
-		end
-		return Config.Tuning.SkillRanges[slotIdx]
-	end
-
-	local pr = trackObj.Priority
-	if pr == Enum.AnimationPriority.Action then
-		return Config.Tuning.M1Range
-	elseif pr == Enum.AnimationPriority.Action2 then
-		return Config.Tuning.SkillRanges[1]
-	elseif pr == Enum.AnimationPriority.Action3 then
-		return math.max(Config.Tuning.SkillRanges[2], Config.Tuning.SkillRanges[3])
-	elseif pr == Enum.AnimationPriority.Action4 then
-		return math.max(Config.Tuning.SkillRanges[1], Config.Tuning.SkillRanges[2], Config.Tuning.SkillRanges[3], Config.Tuning.SkillRanges[4])
-	end
-	return nil
-end
-
-local function onEnemyAnim(enemy, trackObj)
-	if not Alive or not trackObj or not trackObj.Animation then return end
-	local animId = numId(trackObj.Animation.AnimationId)
-	if animId == "" or Config.BuildData.AnimBlacklist[animId] then return end
-
-	local lC, lH, lR = getParts(LocalPlayer)
-	local eC, eH, eR = getParts(enemy)
-	if not lC or not eC or isDisabled(lC, lH) or isDisabled(eC, eH) then return end
-
-	local diff = lR.Position - eR.Position
-	local dist = diff.Magnitude
-	if dist < 1e-3 or not isFinite(dist) then return end
-
-	if dist <= Config.Tuning.CounterWarnRange then
-		Combat.LastEnemyAnimId = animId
-	end
-
-	if Config.Features.CounterNotifier and dist <= Config.Tuning.CounterWarnRange then
-		local aName = trackObj.Name or ""
-		if Config.BuildData.CounterAnimIds[animId] or hasWord(aName, Config.BuildData.CounterKeywords) then
-			ShowCounterBanner("COUNTER: " .. enemy.DisplayName .. "!")
-			return
-		end
-	end
-
-	if not Config.Features.AutoBlock then return end
-	if Config.Features.AutoBlockOnlyTarget and Config.TargetUserId and enemy.UserId ~= Config.TargetUserId then return end
-
-	local facing = eR.CFrame.LookVector:Dot(diff / dist)
-	if facing < Config.Tuning.FacingDotMin then return end
-
-	local reqRange = resolveSkillRangeForEnemy(enemy, eC, animId, trackObj)
-	if reqRange and dist <= reqRange then
-		startAutoBlock("Auto", enemy, Config.Tuning.AutoBlockHold)
-	end
-end
-
-local function hookEnemyChar(p, char)
-	if not p or p == LocalPlayer or not char then return end
-	local b = PlayerConns[p]
-	if not b then b = {}; PlayerConns[p] = b end
-
-	
